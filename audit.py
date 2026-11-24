@@ -122,6 +122,7 @@ class _Line:
     text: str
     top: float = 0.0
     page: int = 0
+    size: float = 12.0  # corps max de la ligne (notes de bas de page : 10 pt)
 
 
 def source_lines(pdf_bytes: bytes) -> List[_Line]:
@@ -129,8 +130,9 @@ def source_lines(pdf_bytes: bytes) -> List[_Line]:
     out: List[_Line] = []
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for pi, page in enumerate(pdf.pages):
-            for ln in page.extract_text_lines(return_chars=False):
-                out.append(_Line(ln["x0"], ln["text"], ln["top"], pi))
+            for ln in page.extract_text_lines(return_chars=True):
+                size = max((c.get("size", 12.0) for c in ln["chars"]), default=12.0)
+                out.append(_Line(ln["x0"], ln["text"], ln["top"], pi, size))
             page.flush_cache()
     return out
 
@@ -257,8 +259,19 @@ def _tail_zone(lines: List[_Line], baseline: float) -> int:
 # --------------------------------------------------------------------------- #
 # Diff au mot
 # --------------------------------------------------------------------------- #
-def _para_words(p) -> List[str]:
-    return words(" ".join("".join(r.text for r in b.runs) for b in p.blocks) or p.text)
+_NOTE_MAX_SIZE = 11.0  # ligne de note de bas de page : tout en 10 pt (corps 12)
+
+
+def _para_words(p, notes: bool = True) -> List[str]:
+    """Mots d'un paragraphe ; `notes=False` : sans ses notes de bas de page."""
+    blocks = [b for b in p.blocks if notes or getattr(b, "kind", "text") != "footnote"]
+    return words(" ".join("".join(r.text for r in b.runs) for b in blocks) or (p.text if notes else ""))
+
+
+def _note_words(p) -> List[str]:
+    return words(" ".join(
+        "".join(r.text for r in b.runs) for b in p.blocks if getattr(b, "kind", "text") == "footnote"
+    ))
 
 
 def _heading_words(p) -> List[str]:
@@ -329,6 +342,17 @@ def check_text(lang: str, pdf_bytes: bytes, decision: Decision) -> Tuple[List[Mi
     lines = source_lines(pdf_bytes)
     baseline = _baseline(lines)
     pre, segs = _segments(lines)
+    # Notes de bas de page : hors du flux du corps (le Parser les rattache à la fin
+    # du ¶ qui porte leur appel). Vérifiées à part, comme un flux continu.
+    note_src: List[Tuple[int, str]] = []
+    for n in sorted(segs):
+        body = []
+        for ln in segs[n]:
+            if ln.size < _NOTE_MAX_SIZE:
+                note_src.append((n, ln.text))
+            else:
+                body.append(ln)
+        segs[n] = body
     paras = {p.number: p for p in decision.paragraphs}
     starts = {s.start for s in decision.sections if s.start}
     problems: List[str] = []
@@ -361,7 +385,7 @@ def check_text(lang: str, pdf_bytes: bytes, decision: Decision) -> Tuple[List[Mi
         if n == last:
             allowed.append((_tail_zone(seg, baseline), len(seg)))
         p = paras.get(n)
-        kept = [str(n)] + (_para_words(p) if p else []) + _heading_words(paras.get(n + 1))
+        kept = [str(n)] + (_para_words(p, notes=False) if p else []) + _heading_words(paras.get(n + 1))
         m, extra = _diff_segment(lang, n, seg, allowed, kept)
         missing += m
         nxt = paras.get(n + 1)
@@ -376,6 +400,17 @@ def check_text(lang: str, pdf_bytes: bytes, decision: Decision) -> Tuple[List[Mi
                 f"{lang}: ¶{n} has {len(extra)} word(s) not found at that place in the PDF: "
                 f"“{' '.join(extra[:_EXCERPT_WORDS])}”"
             )
+    # Notes : tous leurs mots, dans l'ordre, doivent se retrouver dans les blocs
+    # « footnote » des paragraphes (dans l'ordre des paragraphes).
+    raw_notes = [(n, w) for n, t in note_src for w in words(t)]
+    kept_notes = [w for num in sorted(paras) for w in _note_words(paras[num])]
+    sm = difflib.SequenceMatcher(None, [w for _n, w in raw_notes], kept_notes, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag in ("replace", "delete"):
+            run = [w for _n, w in raw_notes[i1:i2]]
+            if tag == "replace" and "".join(run) == "".join(kept_notes[j1:j2]):
+                continue
+            missing.append(Missing(lang, raw_notes[i1][0], len(run), "(footnote) " + " ".join(run[:_EXCERPT_WORDS])))
     return missing, problems
 
 

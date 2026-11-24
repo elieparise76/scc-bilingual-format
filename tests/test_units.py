@@ -286,3 +286,31 @@ def test_cover_without_citation_label_has_no_citation():
     assert P._parse_header(reports)[1] == ""
     judgment = Page([(50, "CITATION: R. v. Hilbach, 2023 SCC 3"), (80, "BETWEEN:")])
     assert P._parse_header(judgment)[1] == "2023 SCC 3"
+
+
+# --- Notes de bas de page --------------------------------------------------- #
+def _sized(lines, size):
+    for _t, ws in lines:
+        for w in ws:
+            w["size"] = size
+    return lines
+
+
+def test_footnote_leaves_running_text_and_follows_its_call():
+    """20480 : la note 2 (10 pt, bas de page) s'insérait au milieu d'une phrase."""
+    p1 = _sized(stack(("[1] First paragraph ends here.", 90, 0)), 12.0)
+    p2 = _sized(stack(("[2] Rules were set in the 19th century.", 90, 50), ("These Acts contain a", 90, 28)), 12.0)
+    call = line("2", 330, p2[0][1][0]["top"] - 1)
+    call[1][0]["size"] = 8.0
+    p2[0][1].append(call[1][0])
+    note = _sized(stack(("2 For Alberta, see the Sale of Goods Act.", 90, 300)), 10.0)
+    note[0][1][0]["size"] = 6.5
+    rest = _sized([line("variety of rules.", 90, 100, page=1)], 12.0)
+    paras = P._extract_paragraphs(p1 + p2 + note + rest)
+    blocks2 = paras[2][0]
+    body = " ".join(r.text for b in blocks2 if b.kind == "text" for r in b.runs)
+    assert "Alberta" not in body and body.endswith("contain a variety of rules.")
+    notes = [b for b in blocks2 if b.kind == "footnote"]
+    assert len(notes) == 1 and "".join(r.text for r in notes[0].runs).startswith("2 For Alberta")
+    assert any(r.superscript and r.text.strip() == "2" for r in blocks2[0].runs)
+    assert not any(b.kind == "footnote" for b in paras[1][0])

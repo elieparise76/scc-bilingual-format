@@ -499,13 +499,34 @@ def _word_style(word: dict) -> tuple[bool, bool]:
     return ("italic" in f or "oblique" in f), ("bold" in f)
 
 
+# Notes de bas de page : le corps (et les citations) est en 12 pt, le texte des
+# notes en 10 pt (son numéro en 6,5 pt), l'appel dans le corps est un chiffre en
+# 8 pt. Une ligne dont tous les mots sont sous `_NOTE_MAX_SIZE` est une ligne de note.
+_NOTE_MAX_SIZE = 11.0
+_CALL_MAX_SIZE = 9.5
+
+
+def _is_note_line(words: List[dict]) -> bool:
+    return bool(words) and max(w.get("size", 12.0) for w in words) < _NOTE_MAX_SIZE
+
+
+def _is_call(word: dict) -> bool:
+    """Appel de note : chiffres seuls, en petit corps, dans une ligne du corps."""
+    return word.get("size", 12.0) < _CALL_MAX_SIZE and word["text"].isdigit()
+
+
 def _line_runs(words: List[dict]) -> List[TextRun]:
-    """Fragments stylés d'une ligne ; chaque mot porte une espace finale."""
+    """Fragments stylés d'une ligne ; chaque mot porte une espace finale, sauf un
+    appel de note, collé au mot qui le précède (« century.² »)."""
     runs: List[TextRun] = []
     for w in words:
         italic, bold = _word_style(w)
+        if _is_call(w) and runs:
+            runs[-1].text = runs[-1].text.rstrip()
+            runs.append(TextRun(w["text"] + " ", italic, bold, superscript=True))
+            continue
         token = w["text"] + " "
-        if runs and runs[-1].italic == italic and runs[-1].bold == bold:
+        if runs and runs[-1].italic == italic and runs[-1].bold == bold and not runs[-1].superscript:
             runs[-1].text += token
         else:
             runs.append(TextRun(token, italic, bold))
@@ -519,10 +540,15 @@ def _normalize_runs(runs: List[TextRun]) -> List[TextRun]:
         t = re.sub(r"\s+", " ", r.text)
         if not t:
             continue
-        if out and out[-1].italic == r.italic and out[-1].bold == r.bold:
+        if (
+            out
+            and out[-1].italic == r.italic
+            and out[-1].bold == r.bold
+            and out[-1].superscript == r.superscript
+        ):
             out[-1].text += t
         else:
-            out.append(TextRun(t, r.italic, r.bold))
+            out.append(TextRun(t, r.italic, r.bold, r.superscript))
     if out:
         out[0].text = out[0].text.lstrip()
         out[-1].text = out[-1].text.rstrip()
@@ -1192,11 +1218,35 @@ def _candidate_block(lines: List[tuple]) -> List[tuple]:
     return lines[cut:]
 
 
+def _sized_words(page) -> List[dict]:
+    """Mots (avec police) + `size` = corps maximal de leurs caractères.
+
+    Pas `extra_attrs=["size"]` : il couperait les mots aux changements de corps,
+    donc les petites capitales (« JAMAL J. — » → « J AMAL »). Un appel de note
+    collé au mot (« century.2 », le « 2 » en 8 pt) en est détaché ici."""
+    out: List[dict] = []
+    for w in page.extract_words(extra_attrs=["fontname"], return_chars=True):
+        chars = w.pop("chars")
+        k = len(chars)
+        while k > 0 and chars[k - 1]["text"].isdigit() and chars[k - 1]["size"] < _CALL_MAX_SIZE:
+            k -= 1
+        if 0 < k < len(chars) and max(c["size"] for c in chars[:k]) >= _NOTE_MAX_SIZE:
+            head, call = chars[:k], chars[k:]
+            out.append(dict(w, text="".join(c["text"] for c in head), x1=head[-1]["x1"],
+                            size=max(c["size"] for c in head)))
+            out.append(dict(w, text="".join(c["text"] for c in call), x0=call[0]["x0"],
+                            size=max(c["size"] for c in call)))
+            continue
+        w["size"] = max((c["size"] for c in chars), default=12.0)
+        out.append(w)
+    return out
+
+
 def _body_lines(pages) -> List[tuple]:
     """Lignes (texte, mots avec police) de tout le document, page par page."""
     body_lines: List[tuple] = []
     for pi, p in enumerate(pages):
-        for row in _lines(p.extract_words(extra_attrs=["fontname"])):
+        for row in _lines(_sized_words(p)):
             for w in row["words"]:
                 w["page"] = pi  # la géométrie des blocs compare des lignes de même page
             body_lines.append((row["text"], row["words"]))
@@ -1217,18 +1267,28 @@ def _extract_paragraphs(body_lines: List[tuple]) -> Dict[int, "_ParaData"]:
     # Segments : lignes de [N] (incluse) jusqu'avant [N+1]. `pre` = avant [1].
     pre: List[tuple] = []
     segments: List[dict] = []
+    notes: List[dict] = []  # {"num", "lines", "seg"} — notes de bas de page
     expected = 1
     cur: Optional[dict] = None
     for text, words in body_lines:
         m = _LINE_MARKER.match(text)
         if m and int(m.group(1)) == expected:
-            cur = {"n": expected, "lines": [(text, words)]}
+            cur = {"n": expected, "lines": [(text, words)], "calls": set()}
             segments.append(cur)
             expected += 1
         elif cur is None:
             pre.append((text, words))
+        elif _is_note_line(words):
+            # Hors du flux : une note commence par son numéro en exposant ; sans
+            # numéro, la ligne prolonge la note précédente (note sur 2 pages).
+            first = words[0]
+            if first["text"].isdigit() and first.get("size", 12.0) < _CALL_MAX_SIZE or not notes:
+                notes.append({"num": first["text"], "lines": [], "seg": cur["n"],
+                              "page": first.get("page", 0)})
+            notes[-1]["lines"].append((text, words))
         else:
             cur["lines"].append((text, words))
+            cur["calls"].update((w["text"], w.get("page", 0)) for w in words if _is_call(w))
 
     if not segments:
         return {}
@@ -1255,6 +1315,18 @@ def _extract_paragraphs(body_lines: List[tuple]) -> Dict[int, "_ParaData"]:
         )
         pending = tail
         pending_cand = _candidate_block(seg["lines"])
+
+    # Chaque note va au paragraphe qui porte son appel **sur la même page** (une
+    # note est imprimée au bas de la page de son appel ; un exposant « m² » ailleurs
+    # n'est pas un appel, 21323) ; repli : le paragraphe où elle est imprimée.
+    # Bloc distinct, après la prose du paragraphe.
+    for note in notes:
+        key = (note["num"], note["page"])
+        hits = [s["n"] for s in segments if key in s["calls"] and s["n"] <= note["seg"]]
+        target = hits[-1] if hits else note["seg"]
+        runs = _normalize_runs([r for _t, w in note["lines"] for r in _line_runs(w)])
+        if runs:
+            result[target][0].append(TextBlock(runs=runs, indent=1, kind="footnote"))
     return result
 
 

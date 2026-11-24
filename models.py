@@ -32,6 +32,8 @@ class TextRun:
     text: str
     italic: bool = False
     bold: bool = False
+    # Appel de note de bas de page (chiffre en exposant dans le PDF, ex. « century.² »).
+    superscript: bool = False
 
 
 @dataclass
@@ -48,6 +50,10 @@ class TextBlock:
 
     runs: List[TextRun] = field(default_factory=list)
     indent: int = 0
+    # "text" (corps, citation, liste) ou "footnote" : note de bas de page rattachée
+    # au paragraphe qui porte son appel, placée après sa prose (le PDF l'imprime
+    # au bas de la page ; la lire dans le flux l'insérait au milieu d'une phrase).
+    kind: str = "text"
 
 
 @dataclass
