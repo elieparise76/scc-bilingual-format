@@ -35,12 +35,28 @@ def _reconcile_headings(
     déjà détecté un sous-titre."""
     for n in sorted(set(fr_paras) & set(en_paras)):
         fr, en = fr_paras[n], en_paras[n]
-        if fr.headings and not en.headings and en.heading_candidates:
+        if fr.headings and not en.headings and _comparable(en.heading_candidates, fr.headings):
             en.headings = en.heading_candidates
             _drop_duplicate_tail(en_paras.get(n - 1), en.headings)
-        elif en.headings and not fr.headings and fr.heading_candidates:
+        elif en.headings and not fr.headings and _comparable(fr.heading_candidates, en.headings):
             fr.headings = fr.heading_candidates
             _drop_duplicate_tail(fr_paras.get(n - 1), fr.headings)
+
+
+def _comparable(candidates: List[str], confirmed: List[str]) -> bool:
+    """Le candidat a-t-il la **taille d'un titre** comparable au titre confirmé ?
+
+    L'extraction permissive remonte tant que les lignes ne finissent pas une
+    phrase : derrière une citation en bloc mal close, elle peut avaler toute la
+    citation (20694 ¶68 : 130 mots de citation + « (b) Livent (2017) »).
+    Promouvoir cela déplacerait de la prose dans un titre. Les décisions étant
+    parallèles, un vrai titre a à peu près la même longueur dans les deux
+    langues : on refuse un candidat de plus de 2× (+ 8 mots) le titre confirmé."""
+    if not candidates:
+        return False
+    nc = len(" ".join(candidates).split())
+    nf = len(" ".join(confirmed).split())
+    return nc <= 2 * nf + 8
 
 
 def _drop_duplicate_tail(prev: Optional[Paragraph], headings: List[str]) -> None:

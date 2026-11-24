@@ -72,8 +72,8 @@ _DISPOSITION_START = re.compile(
 )
 _BLOCK_PREV_END = re.compile(r"[.:;]\s*$")
 _LABEL_KEYWORD = re.compile(
-    r"\b(REASONS|MOTIFS|JUDGMENT|JUGEMENT|DISSENTING|CONCURRING|"
-    r"DISSIDENT|CONCORDANT|JOINT|CONJOINT)\b",
+    r"\b(REASONS|MOTIFS|JUDGMENT|JUGEMENT|DISSENTING|DISSENT|CONCURRING|"
+    r"DISSIDENT|DISSIDENCE|CONCORDANT|JOINT|CONJOINT)\b",
     re.IGNORECASE,
 )
 _BODY_LABELS = re.compile(r"^(BETWEEN|AND BETWEEN|ENTRE|ET ENTRE|- and -|- et -)\b")
@@ -348,7 +348,9 @@ def _clean_author(author: str) -> str:
     a = _PARA_RANGE.sub("", author)
     a = re.sub(r"\b\d+\)", "", a)  # fragments de plage ayant débordé (« 144) »)
     a = re.sub(r"\s+", " ", a).strip()
-    return a
+    # « JUGEMENT LU PAR : La juge Côté » : le « : » du libellé tombe parfois dans
+    # la colonne auteur (jugement oral, 20696).
+    return a.lstrip(": ").strip()
 
 
 def _find_coram_page(pages) -> Optional[int]:
@@ -566,6 +568,12 @@ _SENT_END = re.compile(r"[.?!][\"'”’»]*$|[^.\s][)\]][\"'”’»]*$")
 # (« … du par. 24(1). ») → captée par la 1re branche de `_SENT_END`.
 _SUBSECTION_END = re.compile(r"\d\(\d+\)$")
 _COLON_END = re.compile(r":\s*$")
+# Note éditoriale entre crochets **complète sur la ligne** qui clôt une citation
+# en bloc : « … fades away. [Emphasis in original; p. 719.] », « [Je souligne.] ».
+# C'est une fin de phrase, contrairement à un « .] » isolé (débordement de titre,
+# « … para. 38.] », dont le « [ » est sur une ligne précédente). Sans cela la
+# frontière remontait au « : » d'introduction de la citation (20694 ¶67).
+_BRACKET_NOTE_END = re.compile(r"\[[^\[\]]*[.!?]\]\s*$")
 _DASH_END = re.compile(r"—\s*$")  # ligne d'auteur d'opinion (lead-in)
 # Ligne d'**attribution d'une opinion** : entièrement en CAPITALES, finissant par
 # « — » (« LA JUGE MOREAU — », « MARTIN J. — », « THE COURT — »). L'absence de
@@ -584,6 +592,8 @@ def _ends_sentence(text: str) -> bool:
     (voir `_SUBSECTION_END`) — sinon `_find_boundary` plaçait la frontière sur
     le débordement d'un sous-titre (« … Under Section 24(1) ») et le tronquait."""
     t = text.rstrip()
+    if _BRACKET_NOTE_END.search(t):
+        return True
     return bool(_SENT_END.search(t)) and not _SUBSECTION_END.search(t)
 
 
@@ -703,7 +713,42 @@ def _opinion_break_index(lines: List[tuple]) -> Optional[int]:
     return None
 
 
-def _block_split(lines: List[tuple]) -> tuple:
+_PREAMBLE_MAX = 4  # lignes max du préambule d'une mention d'attribution
+
+
+def _opens_block(lines: List[tuple], k: int, baseline: float) -> bool:
+    """La ligne k ouvre-t-elle un alinéa (retrait de 1re ligne après une fin de
+    phrase) ? Ex. le préambule « The reasons of … were delivered by »."""
+    words = lines[k][1]
+    return (
+        k > 0
+        and bool(words)
+        and words[0]["x0"] - baseline >= _INDENT_L1
+        and bool(_BLOCK_PREV_END.search(lines[k - 1][0].rstrip()))
+    )
+
+
+def _preamble_start(lines: List[tuple], author: int, baseline: Optional[float]) -> Optional[int]:
+    """Début du préambule d'une mention d'attribution dont la ligne d'auteur est
+    à l'index `author` : l'alinéa juste au-dessus (au plus `_PREAMBLE_MAX`
+    lignes), repéré par son retrait de 1re ligne. None si introuvable.
+
+    Par structure et non par ponctuation : le préambule peut lui-même finir une
+    ligne par un point (« The reasons of Wagner C.J. and Karakatsanis, O’Bonsawin
+    and Moreau JJ. / were delivered by », 20723 ¶148) — la règle « remonter
+    jusqu'à une ligne finissant par “.” » le coupait et laissait sa 1re ligne
+    dans le paragraphe précédent."""
+    if baseline is None:
+        return None
+    for k in range(author - 1, max(-1, author - 1 - _PREAMBLE_MAX), -1):
+        if _LINE_MARKER.match(lines[k][0]):
+            return None
+        if _opens_block(lines, k, baseline):
+            return k
+    return None
+
+
+def _block_split(lines: List[tuple], baseline: Optional[float] = None) -> tuple:
     """(prose, bloc-titre) d'un segment. Le bloc-titre = lignes après la
     frontière de prose, **si elles forment un vrai bloc de sous-titres**. Sinon
     tout reste en prose : frontière finissant par « : » (liste/citation
@@ -720,9 +765,17 @@ def _block_split(lines: List[tuple]) -> tuple:
     `_PRINTED_TOC` / `_strip_lead_in`."""
     brk = _opinion_break_index(lines)
     if brk is not None:
-        b = _find_boundary(lines[:brk])
-        cut = b + 1 if b is not None else brk
-        cut = _peel_fragments(lines, cut, brk)
+        pre = (
+            _preamble_start(lines, brk, baseline)
+            if _LEAD_IN_AUTHOR.match(lines[brk][0].strip())
+            else None
+        )
+        if pre is not None:
+            cut = pre
+        else:
+            b = _find_boundary(lines[:brk])
+            cut = b + 1 if b is not None else brk
+            cut = _peel_fragments(lines, cut, brk)
         return lines[:cut], lines[cut:]
     b = _find_boundary(lines)
     if b is None or _COLON_END.search(lines[b][0].rstrip()):
@@ -965,7 +1018,17 @@ def _candidate_block(lines: List[tuple]) -> List[tuple]:
     return block
 
 
-def _extract_paragraphs(pages) -> Dict[int, "_ParaData"]:
+def _body_lines(pages) -> List[tuple]:
+    """Lignes (texte, mots avec police) de tout le document, page par page."""
+    body_lines: List[tuple] = []
+    for p in pages:
+        for row in _lines(p.extract_words(extra_attrs=["fontname"])):
+            body_lines.append((row["text"], row["words"]))
+        p.flush_cache()  # mémoire : les caches de pdfplumber pèsent lourd
+    return body_lines
+
+
+def _extract_paragraphs(body_lines: List[tuple]) -> Dict[int, "_ParaData"]:
     """Extrait, par numéro, les fragments stylés du paragraphe et ses sous-titres.
 
     Travail **ligne à ligne** sur les mots (avec police) pour conserver les
@@ -973,12 +1036,6 @@ def _extract_paragraphs(pages) -> Dict[int, "_ParaData"]:
     (écarte les années « [2017] »). Le **bloc de sous-titres** d'un paragraphe =
     tout ce qui suit la dernière phrase du paragraphe précédent, jusqu'à son
     marqueur — voir `_block_split` / `_split_into_headings`."""
-    body_lines: List[tuple[str, List[dict]]] = []
-    for p in pages:
-        for row in _lines(p.extract_words(extra_attrs=["fontname"])):
-            body_lines.append((row["text"], row["words"]))
-        p.flush_cache()  # mémoire : les caches de pdfplumber pèsent lourd
-
     baseline = _body_baseline(body_lines)
 
     # Segments : lignes de [N] (incluse) jusqu'avant [N+1]. `pre` = avant [1].
@@ -1001,7 +1058,7 @@ def _extract_paragraphs(pages) -> Dict[int, "_ParaData"]:
         return {}
 
     # Le bloc-titre en fin d'un segment appartient au paragraphe SUIVANT.
-    _, pending = _block_split(pre)  # titres confirmés du 1er paragraphe
+    _, pending = _block_split(pre, baseline)  # titres confirmés du 1er paragraphe
     pending_cand = _candidate_block(pre)  # titres candidats (réconciliation)
     result: Dict[int, "_ParaData"] = {}
     for i, seg in enumerate(segments):
@@ -1013,7 +1070,7 @@ def _extract_paragraphs(pages) -> Dict[int, "_ParaData"]:
             lines = seg["lines"]
             prose, tail = lines[: _tail_start(lines, baseline)], []
         else:
-            prose, tail = _block_split(seg["lines"])
+            prose, tail = _block_split(seg["lines"], baseline)
         blocks = _lines_to_blocks(prose, baseline)
         result[seg["n"]] = (
             blocks,
@@ -1041,42 +1098,43 @@ _AUTHOR_DASH = "—"
 _LEAD_IN_LOOKBACK = 80  # lignes max à remonter pour trouver l'attribution
 
 
-def _extract_lead_ins(pages, opinions: List[_Opinion]) -> Dict[int, str]:
+def _extract_lead_ins(
+    body_lines: List[tuple], opinions: List[_Opinion], baseline: float
+) -> Dict[int, str]:
     """Mention d'attribution verbatim avant la 1re ¶ de chaque opinion.
 
     Ancrée sur la ligne d'auteur en fin de « — » (« THE COURT — ») ; le
-    préambule = les lignes au-dessus jusqu'à la dernière ligne finissant par
-    « . » (fin de la liste des avocats). Reproduite « préambule\\nauteur ».
-    """
-    texts = []
-    for p in pages:
-        texts.append(p.extract_text() or "")
-        p.flush_cache()
-    lines = "\n".join(texts).split("\n")
+    préambule = l'alinéa juste au-dessus (`_preamble_start`, repéré par son
+    retrait de 1re ligne) ; à défaut, les lignes au-dessus jusqu'à la dernière
+    finissant par « . ». Reproduite « préambule\nauteur ». Travaille sur les
+    lignes déjà extraites pour les paragraphes (pas de 2e lecture du PDF)."""
+    texts = [t for t, _w in body_lines]
     result: Dict[int, str] = {}
     for op in opinions:
         idx = next(
-            (i for i, l in enumerate(lines) if re.match(rf"^\s*\[{op.start}\]\s", l)),
+            (i for i, l in enumerate(texts) if re.match(rf"^\s*\[{op.start}\]\s", l)),
             None,
         )
         if idx is None:
             result[op.start] = ""
             continue
         j = idx - 1
-        while j >= 0 and idx - j <= _LEAD_IN_LOOKBACK and not lines[j].rstrip().endswith(
+        while j >= 0 and idx - j <= _LEAD_IN_LOOKBACK and not texts[j].rstrip().endswith(
             _AUTHOR_DASH
         ):
             j -= 1
         if j < 0 or idx - j > _LEAD_IN_LOOKBACK:
             result[op.start] = ""
             continue
-        author_line = lines[j].strip()
-        preamble: List[str] = []
-        k = j - 1
-        while k >= 0 and lines[k].strip() and not lines[k].rstrip().endswith("."):
-            preamble.insert(0, lines[k].strip())
-            k -= 1
-        pre = re.sub(r"\s+", " ", " ".join(preamble)).strip()
+        author_line = re.sub(r"\s+", " ", texts[j]).strip()
+        start = _preamble_start(body_lines, j, baseline)
+        if start is None:
+            start = j
+            while start - 1 >= 0 and texts[start - 1].strip() and not texts[
+                start - 1
+            ].rstrip().endswith("."):
+                start -= 1
+        pre = re.sub(r"\s+", " ", " ".join(texts[start:j])).strip()
         result[op.start] = f"{pre}\n{author_line}" if pre else author_line
     return result
 
@@ -1177,8 +1235,10 @@ def parse_pdf(pdf_bytes: bytes) -> Decision:
         parties = _extract_parties(pages[0])
         docket = _extract_docket(right)
         opinions, coram = _parse_opinions(pages)
-        paras = _extract_paragraphs(pages)
-        lead_ins = _extract_lead_ins(pages, opinions)
+        body = _body_lines(pages)
+        paras = _extract_paragraphs(body)
+        lead_ins = _extract_lead_ins(body, opinions, _body_baseline(body))
+        del body
 
     problems: List[str] = []
     sections = _build_sections(opinions, paras, lead_ins, problems)
