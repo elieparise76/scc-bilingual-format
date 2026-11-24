@@ -88,15 +88,16 @@ _PARTIES_SEP = re.compile(
 # Mots de rôle des parties (1re occurrence dans un groupe). Singulier et pluriel.
 _ROLE_WORDS = re.compile(
     r"^(?:Appellants?|Respondents?|Interveners?|Intervenors?|Applicants?|Petitioners?"
-    r"|Appelants?|Intim[ée]e?s?|Intervenant[e]?s?|Demandeurs?|Demanderesses?"
+    r"|Appelante?s?|Intim[ée]e?s?|Intervenant[e]?s?|Demandeurs?|Demanderesses?"
     r"|Requ[eé]rant[e]?s?|Cross-Appellants?|Mis en cause|Mise en cause)"
     r"(?:[/\s].*)?$",
     re.IGNORECASE,
 )
 # Labels du numéro de dossier (colonne droite). « DOCKET: » en anglais,
 # « DOSSIER : » en français.
+# « DOCKETS: 40095, 40447 » / « DOSSIERS : … » : pourvois joints (20315).
 _DOCKET_RE = re.compile(
-    r"(?:CASE\s+NUMBER|DOCKET|DOSSIER)\s*[:\s]\s*(\d+)", re.IGNORECASE
+    r"(?:CASE\s+NUMBER|DOCKETS?|DOSSIERS?)\s*:?\s*(\d+(?:\s*,\s*\d+)*)", re.IGNORECASE
 )
 
 # --- Détection du retrait (« texte en retrait » : citations en bloc, listes) ---
@@ -245,7 +246,8 @@ _HELD = re.compile(
 
 def _extract_held(pages) -> str:
     """Mention « Held (…): … » / « Arrêt (…) : … » (1re phrase = dispositif)."""
-    full = "\n".join((p.extract_text() or "") for p in pages[2:8])
+    # Jusqu'à la page 12 : un long sommaire repousse « Held » en page 9 (20554).
+    full = "\n".join((p.extract_text() or "") for p in pages[1:12])
     m = _HELD.search(full)
     return re.sub(r"\s+", " ", m.group(0)).strip() if m else ""
 
@@ -340,7 +342,7 @@ def _extract_parties(page) -> List[Tuple[str, str]]:
             continue
         role_idx = next((i for i, t in enumerate(group) if _ROLE_WORDS.match(t)), -1)
         if role_idx >= 0:
-            name = " ".join(group[:role_idx]).strip()
+            name = re.sub(r"(?<=[^\W\d_]-) (?=\w)", "", " ".join(group[:role_idx])).strip()
             role = group[role_idx].strip()
         else:
             name = " ".join(group).strip()
@@ -353,7 +355,7 @@ def _extract_parties(page) -> List[Tuple[str, str]]:
 def _extract_docket(right_text: str) -> str:
     """Numéro de dossier depuis le texte de la colonne droite de la couverture."""
     m = _DOCKET_RE.search(right_text)
-    return m.group(1) if m else ""
+    return re.sub(r"\s*,\s*", ", ", m.group(1)) if m else ""
 
 
 # --------------------------------------------------------------------------- #
@@ -990,12 +992,21 @@ def _heading_tail_start(lines: List[tuple], baseline: float) -> int:
     bounds = starts + [len(lines)]
     cut = len(lines)
     for bi in range(len(starts) - 1, 0, -1):
-        if not _heading_like(lines[bounds[bi] : bounds[bi + 1]], baseline):
+        block = lines[bounds[bi] : bounds[bi + 1]]
+        # Préambule d'un jugement oral (« The following are the reasons delivered
+        # orally by »), l'auteur ouvrant le ¶ suivant : il part avec la mention
+        # d'attribution (`_extract_lead_ins`), pas dans la prose de ce ¶.
+        oral = bi == len(starts) - 1 and _is_oral_preamble(block)
+        if not (oral or _heading_like(block, baseline)):
             break
         cut = bounds[bi]
     if 0 < cut < len(lines) and _COLON_END.search(lines[cut - 1][0].rstrip()):
         return len(lines)
     return cut
+
+
+def _is_oral_preamble(block: List[tuple]) -> bool:
+    return bool(block) and len(block) <= _PREAMBLE_MAX and bool(_BY_END.search(block[-1][0]))
 
 
 _FR_ENUM_REF = re.compile(r"(?<![(A-Za-zÀ-ÿ])[a-z]{1,4} ?\)")  # « 1l)1 », « 1 l )1 »
@@ -1100,6 +1111,8 @@ def _split_into_headings(block: List[tuple], drop_fragments: bool = False) -> Li
     headings: List[str] = []
     bounds = _visual_starts(block) + [len(block)]
     for a, b in zip(bounds, bounds[1:]):
+        if b == len(block) and _is_oral_preamble(block[a:b]):
+            continue  # préambule de jugement oral : c'est la mention d'attribution
         t = re.sub(r"\s+", " ", " ".join(text for text, _w in block[a:b])).strip()
         if t:
             headings.append(t)
@@ -1390,10 +1403,21 @@ def _extract_lead_ins(
                 floor = i
                 break
         j = idx - 1
-        while j > floor and not texts[j].rstrip().endswith(_AUTHOR_DASH):
+        # Vraie ligne d'auteur seulement (pas une ligne de mots-clés du sommaire
+        # qui finit aussi par « — »).
+        while j > floor and not _is_author_line(body_lines, j):
             j -= 1
         if j <= floor:
-            result[op.start] = ""
+            # Jugement rendu oralement : le préambule (« The judgment of the Court
+            # was delivered orally by ») précède [N] et l'auteur (« THE CHIEF
+            # JUSTICE — ») ouvre le ¶ lui-même. La mention = ce préambule ; il ne
+            # devient plus le sous-titre du ¶1 (17 jugements oraux).
+            if idx > 0 and _BY_END.search(texts[idx - 1]):
+                start = _preamble_start(body_lines, idx, baseline)
+                start = idx - 1 if start is None else start
+                result[op.start] = re.sub(r"\s+", " ", " ".join(texts[start:idx])).strip()
+            else:
+                result[op.start] = ""
             continue
         author_line = re.sub(r"\s+", " ", texts[j]).strip()
         start = _preamble_start(body_lines, j, baseline)
@@ -1497,8 +1521,15 @@ def parse_pdf(pdf_bytes: bytes) -> Decision:
         pages = pdf.pages
         title, citation = _parse_header(pages[0])
         right = _cover_right_text(pages[0])
-        hearing_date = _find_cover_date(right, r"(?:APPEALS? HEARD|APPELS? ENTENDUS?)")
-        decision_date = _find_cover_date(right, r"(?:JUDGMENT RENDERED|JUGEMENT RENDU)")
+        # « APPEAL HEARD AND JUDGMENT RENDERED: … » (jugement à l'audience, motifs
+        # plus tard) : une seule date pour les deux ; « APPEAL REHEARD » (20302).
+        both = _find_cover_date(
+            right, r"(?:APPEALS?\s+HEARD\s+AND\s+JUDGMENT\s+RENDERED|APPELS?\s+ENTENDUS?\s+ET\s+JUGEMENT\s+RENDU)"
+        )
+        hearing_date = both or _find_cover_date(
+            right, r"(?:APPEALS?\s+(?:RE)?HEARD|APPELS?\s+(?:RÉ)?ENTENDUS?)"
+        )
+        decision_date = both or _find_cover_date(right, r"(?:JUDGMENT\s+RENDERED|JUGEMENT\s+RENDU)")
         appeal_from, catchwords = _extract_appeal_and_catchwords(pages)
         held = _extract_held(pages)
         parties = _extract_parties(pages[0])

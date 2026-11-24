@@ -320,3 +320,23 @@ def test_hyphen_at_line_end_is_rejoined_without_space():
     lines = stack(("[1] The decision-", 90, 0), ("maker relied on R.S.C. 1985, c. C-", 90, 28), ("47 as amended — and", 90, 28), ("so on.", 90, 28))
     text = " ".join(r.text for b in P._lines_to_blocks(lines, 90.0) for r in b.runs)
     assert "decision-maker relied" in text and "c. C-47 as" in text and "— and so on." in text
+
+
+# --- Page de garde et jugements oraux -------------------------------------- #
+def test_cover_docket_plural_and_roles():
+    assert P._extract_docket("DOCKETS: 40095, 40447\nKing") == "40095, 40447"
+    assert P._extract_docket("DOSSIER : 40498") == "40498"
+    assert P._ROLE_WORDS.match("Appelante") and P._ROLE_WORDS.match("Intimées")
+
+
+def test_oral_judgment_preamble_is_the_lead_in_not_a_heading():
+    body = stack(
+        ("Francesca Ferguson and Nooral Ahmed, for the respondent.", 130, 0),
+        ("The judgment of the Court was delivered orally by", 130, 52),
+        ("[1] THE CHIEF JUSTICE — The respondent was acquitted.", 72, 52),
+        ("[2] The appeal is dismissed.", 72, 52),
+    )
+    ops = [P._Opinion(SectionType.MAJORITY, "The Chief Justice", 1, 2)]
+    paras = P._extract_paragraphs(body)
+    assert paras[1][1] == []  # pas de sous-titre
+    assert P._extract_lead_ins(body, ops, 72.0)[1] == "The judgment of the Court was delivered orally by"

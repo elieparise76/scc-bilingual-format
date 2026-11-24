@@ -189,7 +189,12 @@ def _lead_in_zone(lines: List[_Line], baseline: float) -> Optional[Tuple[int, in
             author = k
             break
     if author is None:
-        return None
+        # Jugement oral : préambule « … delivered orally by » juste avant [N],
+        # l'auteur étant dans le ¶ lui-même.
+        if lines and _BY_END.search(lines[-1].text):
+            author = len(lines)
+        else:
+            return None
     start = author
     for k in range(author - 1, max(-1, author - 1 - _PREAMBLE_MAX), -1):
         if _MARKER.match(lines[k].text):
@@ -197,13 +202,13 @@ def _lead_in_zone(lines: List[_Line], baseline: float) -> Optional[Tuple[int, in
         if _opens_block(lines, k, baseline):
             start = k
             break
-    end = author + 1
+    end = min(author + 1, len(lines))
     toc = next(
         (k for k in range(end, len(lines)) if _PRINTED_TOC.search(lines[k].text)), None
     )
     if toc is not None:
         end = _toc_end(lines, toc)
-    return start, author + 1, end
+    return start, min(author + 1, len(lines)), end
 
 
 def _check_lead_in(lang: str, para: int, lines: List[_Line], lead_in: str) -> List[Missing]:
