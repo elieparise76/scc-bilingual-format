@@ -104,3 +104,36 @@ def test_whole_corpus(tmp_path):
     results = json.loads(out.read_text())
     lost = [r["item"] for r in results if r.get("format_ok") and not r.get("complete")]
     assert lost == []
+
+
+# Décisions du corpus où l'audit de novembre 2026 a trouvé une perte (ou un
+# défaut de structure) : chacune doit désormais être complète. Une par test.
+REGRESSIONS = [
+    "20302",  # liste des motifs sur 2 pages (constat 1)
+    "20504",  # aucune plage sur la page du CORAM + titre « (2018) » (constats 2, 6)
+    "20554",  # mention de la 1re opinion au-delà de 80 lignes (table imprimée)
+    "20723",  # « J. Wilson-Raybould)). » + préambule finissant par « JJ. »
+    "20977",  # auteur en casse mixte, table numérotée « [88] »
+    "21317",  # dernière ligne « (1970) (now s. 495(3) Cr. C.) … » (constat 5)
+    "21532",  # annexe « Timeline » contenant « Counsel indicates… » (constat 8)
+    "21699",  # sous-titre finissant par « — »
+]
+
+
+@pytest.mark.parametrize("item", REGRESSIONS)
+def test_corpus_regressions_complete(item):
+    en, fr, dec_en, dec_fr, _s = parsed(item)
+    r = audit(en, fr, dec_en, dec_fr)
+    assert r.complete, r.problems[:5]
+
+
+@pytest.mark.parametrize("item", ["20736", "20755", "21746", "21506", "19389", "19639"])
+def test_unsupported_pdfs_refused(item):
+    """Numéros-images (20736 EN, 20755), audience non numérotée (21746), motifs à
+    suivre (21506), PDF du Recueil (19639 ; 19389 : anglais Recueil, français jugement)."""
+    from parser import parse_pdf
+
+    from conftest import pdf_pair
+
+    en, fr = pdf_pair(item)
+    assert not format_result(parse_pdf(en), parse_pdf(fr)).format_ok

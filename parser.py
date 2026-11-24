@@ -207,12 +207,16 @@ def _parse_header(page) -> tuple[str, str]:
         left_parts.append(_col_text(row, split, "left"))
     blob = re.sub(r"\s+", " ", " ".join(left_parts)).strip()
 
-    cite_m = _CITATION.search(blob)
+    label_m = re.search(r"(CITATION|R[ÉE]F[ÉE]RENCE)\s*:", blob)
+    # Sans libellé « CITATION: / RÉFÉRENCE : » en page 1, ce n'est pas la
+    # couverture d'un jugement : c'est le PDF du Recueil (S.C.R./R.C.S., bilingue,
+    # lignes anglaises et françaises entrelacées), que le site sert une fois la
+    # décision publiée. Pas de référence → le contrôle de format le refuse.
+    cite_m = _CITATION.search(blob) if label_m else None
     citation = (
         f"{cite_m.group(1)} {cite_m.group(2)} {cite_m.group(3)}" if cite_m else ""
     )
 
-    label_m = re.search(r"(CITATION|R[ÉE]F[ÉE]RENCE)\s*:", blob)
     start = label_m.end() if label_m else 0
     end = cite_m.start() if cite_m else len(blob)
     title = blob[start:end].strip().rstrip(",").strip()
@@ -1141,7 +1145,9 @@ def _body_baseline(body_lines: List[tuple]) -> float:
 
 # Ligne d'attribution d'opinion (« THE COURT — », « LA JUGE MOREAU — »).
 _AUTHOR_DASH = "—"
-_LEAD_IN_LOOKBACK = 80  # lignes max à remonter pour trouver l'attribution
+# Lignes max à remonter pour trouver la ligne d'auteur : une table des matières
+# imprimée peut en compter plus de 80 (20554 : mention de la 1re opinion perdue).
+_LEAD_IN_LOOKBACK = 400
 
 
 def _extract_lead_ins(
@@ -1164,12 +1170,17 @@ def _extract_lead_ins(
         if idx is None:
             result[op.start] = ""
             continue
+        # Borne haute : le marqueur du ¶ précédent (on ne remonte jamais dans une
+        # autre opinion), et au plus `_LEAD_IN_LOOKBACK` lignes.
+        floor = max(-1, idx - 1 - _LEAD_IN_LOOKBACK)
+        for i in range(idx - 1, floor, -1):
+            if re.match(rf"^\s*\[{op.start - 1}\]\s", texts[i]):
+                floor = i
+                break
         j = idx - 1
-        while j >= 0 and idx - j <= _LEAD_IN_LOOKBACK and not texts[j].rstrip().endswith(
-            _AUTHOR_DASH
-        ):
+        while j > floor and not texts[j].rstrip().endswith(_AUTHOR_DASH):
             j -= 1
-        if j < 0 or idx - j > _LEAD_IN_LOOKBACK:
+        if j <= floor:
             result[op.start] = ""
             continue
         author_line = re.sub(r"\s+", " ", texts[j]).strip()

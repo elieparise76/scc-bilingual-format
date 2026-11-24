@@ -167,8 +167,8 @@ def _opens_block(lines: List[_Line], k: int, baseline: float) -> bool:
 # --------------------------------------------------------------------------- #
 # Zones destinées à partir (reconnues par structure)
 # --------------------------------------------------------------------------- #
-def _lead_in_zone(lines: List[_Line], baseline: float) -> Optional[Tuple[int, int]]:
-    """(début, fin exclue) de la mention d'attribution + table imprimée, ou None.
+def _lead_in_zone(lines: List[_Line], baseline: float) -> Optional[Tuple[int, int, int]]:
+    """(début, fin de la mention, fin exclue de la table imprimée), ou None.
 
     Ancre : la **dernière** ligne d'auteur en capitales finissant par « — ». Le
     préambule (« The reasons of … were delivered by ») est l'alinéa juste
@@ -199,7 +199,18 @@ def _lead_in_zone(lines: List[_Line], baseline: float) -> Optional[Tuple[int, in
     )
     if toc is not None:
         end = _toc_end(lines, toc)
-    return start, end
+    return start, author + 1, end
+
+
+def _check_lead_in(lang: str, para: int, lines: List[_Line], lead_in: str) -> List[Missing]:
+    """La mention d'attribution n'a le droit de quitter le corps que si elle est
+    **reprise** dans le bandeau de son opinion (`Section.lead_in`) : ses mots
+    doivent s'y retrouver, sinon ils sont perdus (opinions fusionnées faute de
+    liste des motifs : la mention était effacée sans être rendue nulle part)."""
+    missing, _extra = _diff_segment(lang, para, lines, [], words(lead_in))
+    for m in missing:
+        m.excerpt = "(lead-in) " + m.excerpt
+    return missing
 
 
 def _toc_end(lines: List[_Line], toc: int) -> int:
@@ -297,11 +308,14 @@ def check_text(lang: str, pdf_bytes: bytes, decision: Decision) -> Tuple[List[Mi
 
     # Avant [1] : seuls les sous-titres du ¶1 (après la mention d'attribution et
     # la table imprimée) sont du corps.
+    lead_ins = {s.start: s.lead_in for s in decision.sections if s.start}
     zone = _lead_in_zone(pre, baseline)
     if zone is not None:
         head = pre[zone[0]:]
-        m, extra = _diff_segment(lang, 1, head, [(0, zone[1] - zone[0])], _heading_words(paras.get(1)))
+        m, extra = _diff_segment(lang, 1, head, [(0, zone[2] - zone[0])], _heading_words(paras.get(1)))
         missing += m
+        if 1 in lead_ins:
+            missing += _check_lead_in(lang, 1, pre[zone[0]:zone[1]], lead_ins[1])
 
     for n in sorted(segs):
         seg = segs[n]
@@ -309,7 +323,8 @@ def check_text(lang: str, pdf_bytes: bytes, decision: Decision) -> Tuple[List[Mi
         if n + 1 in starts:
             z = _lead_in_zone(seg, baseline)
             if z is not None:
-                allowed.append(z)
+                allowed.append((z[0], z[2]))
+                missing += _check_lead_in(lang, n + 1, seg[z[0]:z[1]], lead_ins.get(n + 1, ""))
             else:
                 problems.append(f"{lang}: no lead-in found before opinion starting at ¶{n + 1}.")
         if n == last:

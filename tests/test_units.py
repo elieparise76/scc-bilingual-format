@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import parser as P
 from aligner import _reconcile_headings
-from audit import _diff_segment, _Line, _lead_in_zone, _tail_zone, check_structure
+from audit import _check_lead_in, _diff_segment, _Line, _lead_in_zone, _tail_zone, check_structure
 from models import Decision, Paragraph, SectionType, TextBlock, TextRun
 
 
@@ -165,7 +165,7 @@ def test_checker_allowed_zones_are_structural():
         _Line(95, "I. Overview [93]"),
         _Line(90, "I. Overview"),
     ]
-    assert _lead_in_zone(seg, 90.0) == (1, 5)
+    assert _lead_in_zone(seg, 90.0) == (1, 3, 5)
     tail = [
         _Line(90, "[9] The Court of"),
         _Line(90, "Appeal dismissed it."),
@@ -173,3 +173,32 @@ def test_checker_allowed_zones_are_structural():
         _Line(148, "Solicitors for the appellant: X."),
     ]
     assert _tail_zone(tail, 90.0) == 2
+
+
+def test_lead_in_may_go_only_if_kept_in_banner():
+    lines = [_Line(147, "The reasons of Côté J. were delivered by"), _Line(147, "CÔTÉ J. —")]
+    assert _check_lead_in("en", 64, lines, "The reasons of Côté J. were delivered by\nCÔTÉ J. —") == []
+    lost = _check_lead_in("en", 64, lines, "")
+    assert lost and lost[0].para == 64 and lost[0].words == 10
+
+
+def test_cover_without_citation_label_has_no_citation():
+    """PDF du Recueil (S.C.R.) : pas de « CITATION: » en page 1 → pas de référence lue."""
+
+    class Page:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def extract_words(self):
+            out = []
+            for top, text in self.rows:
+                x = 93
+                for w in text.split():
+                    out.append({"text": w, "x0": x, "x1": x + 5, "top": top, "bottom": top + 9})
+                    x += 6 * len(w) + 4
+            return out
+
+    reports = Page([(50, "116 R. v. HILBACH [2023] 1 S.C.R. 2023 SCC 3"), (80, "BETWEEN:")])
+    assert P._parse_header(reports)[1] == ""
+    judgment = Page([(50, "CITATION: R. v. Hilbach, 2023 SCC 3"), (80, "BETWEEN:")])
+    assert P._parse_header(judgment)[1] == "2023 SCC 3"
