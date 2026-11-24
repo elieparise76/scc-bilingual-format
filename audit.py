@@ -66,7 +66,10 @@ _MARKER = re.compile(r"^\s*\[(\d+)\]")
 # Ligne d'auteur d'une opinion : capitales, finit par « — » (« ROWE J. — »).
 _AUTHOR_LINE = re.compile(r"^(?=[^a-zà-ÿ]*[A-ZÀ-Þ])[^a-zà-ÿ]*—\s*$")
 _PRINTED_TOC = re.compile(r"TABLE\s+(?:OF\s+CONTENTS|DES\s+MATIÈRES)", re.IGNORECASE)
-_TOC_NUMBER = re.compile(r"\s+\d+\s*$")
+_TOC_NUMBER = re.compile(r"\s+\[?\d+\]?\s*$")  # « Overview 1 » ou « Overview [88] »
+# Ligne d'auteur en casse mixte (« Côté J. — ») : seulement après « … by » / « … par ».
+_AUTHOR_ANY_CASE = re.compile(r"^[^\[\]]{2,60}?\s—\s*$")
+_BY_END = re.compile(r"\b(?:by|par)\s*:?\s*$", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"(?:[.!?][)\"'”’»]*|[:;])\s*$")
 _COUNSEL_START = re.compile(
     r"^\s*(?:Solicitors?|Procureur(?:e|es|s)?|Counsel|Avocat(?:e|es|s)?)\b"
@@ -175,7 +178,10 @@ def _lead_in_zone(lines: List[_Line], baseline: float) -> Optional[Tuple[int, in
     de sa 1re entrée comme sous-titre dans le corps."""
     author = None
     for k in range(len(lines) - 1, -1, -1):
-        if _AUTHOR_LINE.match(lines[k].text.strip()):
+        t = lines[k].text.strip()
+        if _AUTHOR_LINE.match(t) or (
+            k > 0 and _AUTHOR_ANY_CASE.match(t) and _BY_END.search(lines[k - 1].text)
+        ):
             author = k
             break
     if author is None:

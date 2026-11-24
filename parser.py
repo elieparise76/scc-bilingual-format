@@ -38,8 +38,10 @@ from models import Decision, Paragraph, Section, SectionType, TextBlock, TextRun
 _HEADER_COL_SPLIT = 310   # en-tête p.1 : colonne de droite (dates/dossier) ~325
 _OPINION_COL_SPLIT = 160  # bloc d'opinions : colonne auteur ~177
 
+# Plage « (paras. 1 to 92) » / « (par. 93 à 144) », ou paragraphe unique
+# « (para. 1) » (jugement d'un seul paragraphe, souvent rendu oralement : 20846).
 _PARA_RANGE = re.compile(
-    r"\(par(?:as|a)?\.?\s*(\d+)\s*(?:to|à|–|-)\s*(\d+)\s*\)", re.IGNORECASE
+    r"\(par(?:as|a)?\.?\s*(\d+)\s*(?:(?:to|à|–|-)\s*(\d+)\s*)?\)", re.IGNORECASE
 )
 _CITATION = re.compile(r"\b(\d{4})\s+(SCC|CSC)\s+(\d+)\b")
 # Ligne de marqueur de paragraphe « [N] … » (ancrée en début de ligne).
@@ -176,13 +178,33 @@ def _col_text(row: dict, split: float, side: str) -> str:
 # --------------------------------------------------------------------------- #
 # 1. Métadonnées
 # --------------------------------------------------------------------------- #
+# Libellés de la colonne droite de la couverture (dates, dossier).
+_RIGHT_LABELS = {"APPEAL", "APPEALS", "JUDGMENT", "DOCKET", "APPEL", "APPELS", "JUGEMENT", "DOSSIER"}
+
+
+def _header_split(page) -> float:
+    """Abscisse de séparation des deux colonnes de l'en-tête de couverture.
+
+    ≈ 310 en général, mais la colonne droite commence parfois plus à gauche
+    (x0 307 au 20939, où « JUDGMENT » passait alors à gauche et cassait la
+    citation « 2025 / SCC 13 » coupée sur deux lignes) : on prend le x0 du
+    1er libellé de droite (« APPEAL HEARD », « JUDGMENT », « DOCKET »…)."""
+    xs = [
+        w["x0"]
+        for w in page.extract_words()
+        if w["text"].rstrip(":") in _RIGHT_LABELS and w["x0"] > 250 and w["top"] < 400
+    ]
+    return min(xs) - 1 if xs else _HEADER_COL_SPLIT
+
+
 def _parse_header(page) -> tuple[str, str]:
     """Extrait (titre, citation neutre) depuis la couverture."""
+    split = _header_split(page)
     left_parts: List[str] = []
     for row in _lines(page.extract_words()):
         if _BODY_LABELS.match(row["text"]):
             break
-        left_parts.append(_col_text(row, _HEADER_COL_SPLIT, "left"))
+        left_parts.append(_col_text(row, split, "left"))
     blob = re.sub(r"\s+", " ", " ".join(left_parts)).strip()
 
     cite_m = _CITATION.search(blob)
@@ -202,7 +224,7 @@ def _cover_right_text(page) -> str:
 
     On recadre car le label sur deux lignes (« JUGEMENT RENDU ») serait sinon
     entrelacé par `extract_text()` global."""
-    crop = page.crop((310, 230, page.width, 480))
+    crop = page.crop((_header_split(page), 230, page.width, 480))
     return re.sub(r"[ \t]+", " ", crop.extract_text() or "")
 
 
@@ -450,7 +472,7 @@ def _parse_opinions(pages) -> Tuple[List[_Opinion], List[str]]:
                     type=_classify(" ".join(cur["label"])),
                     author=_clean_author(" ".join(cur["author"])),
                     start=int(m.group(1)),
-                    end=int(m.group(2)),
+                    end=int(m.group(2) or m.group(1)),
                 )
             )
             cur = None
@@ -708,9 +730,23 @@ def _opinion_break_index(lines: List[tuple]) -> Optional[int]:
     recherche de frontière de prose dans `_block_split` (il ne finit pas une
     phrase, donc il tombe naturellement après la frontière)."""
     for i, (text, _w) in enumerate(lines):
-        if _LEAD_IN_AUTHOR.match(text.strip()) or _PRINTED_TOC.search(text):
+        if _is_author_line(lines, i) or _PRINTED_TOC.search(text):
             return i
     return None
+
+
+# Ligne d'auteur en casse mixte (« Côté J. — », 20977) : acceptée seulement si
+# la ligne au-dessus finit le préambule (« … were delivered by », « … rendus par »).
+_AUTHOR_ANY_CASE = re.compile(r"^[^\[\]]{2,60}?\s—\s*$")
+_BY_END = re.compile(r"\b(?:by|par)\s*:?\s*$", re.IGNORECASE)
+
+
+def _is_author_line(lines: List[tuple], k: int) -> bool:
+    """La ligne k est-elle la ligne d'auteur d'une mention d'attribution ?"""
+    t = lines[k][0].strip()
+    if _LEAD_IN_AUTHOR.match(t):
+        return True
+    return k > 0 and bool(_AUTHOR_ANY_CASE.match(t)) and bool(_BY_END.search(lines[k - 1][0]))
 
 
 _PREAMBLE_MAX = 4  # lignes max du préambule d'une mention d'attribution
@@ -767,7 +803,7 @@ def _block_split(lines: List[tuple], baseline: Optional[float] = None) -> tuple:
     if brk is not None:
         pre = (
             _preamble_start(lines, brk, baseline)
-            if _LEAD_IN_AUTHOR.match(lines[brk][0].strip())
+            if _is_author_line(lines, brk)
             else None
         )
         if pre is not None:
@@ -827,7 +863,8 @@ def _line_x1(words: List[dict]) -> float:
     return max((w["x1"] for w in words), default=0.0)
 
 
-_TOC_PAGE_NO = re.compile(r"\s+\d+\s*$")  # n° de paragraphe d'une entrée de table
+# N° de paragraphe d'une entrée de table imprimée : « … Overview 1 » ou « … [88] ».
+_TOC_PAGE_NO = re.compile(r"\s+\[?\d+\]?\s*$")
 
 
 def _norm(text: str) -> str:
