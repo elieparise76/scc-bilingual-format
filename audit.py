@@ -263,6 +263,8 @@ def _diff_segment(
     missing: List[Missing] = []
     extra: List[str] = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "replace" and "".join(raw[i1:i2]) == "".join(kept[j1:j2]):
+            continue  # même texte, découpé autrement (« overused » / « over used »)
         if tag in ("replace", "insert"):
             extra += kept[j1:j2]
         if tag in ("replace", "delete"):

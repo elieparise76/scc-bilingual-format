@@ -735,10 +735,18 @@ def _block_split(lines: List[tuple]) -> tuple:
 
 
 def _is_citation_fragment(text: str) -> bool:
-    """Fin de citation ayant débordé sur sa propre ligne, pas un sous-titre :
-    parenthèses imbriquées (« G. Boniface)). ») ou année seule entre parenthèses
-    (« (2023), 101 R. du B. can. … »)."""
-    return "))" in text or bool(_CITATION_YEAR.search(text))
+    """Fin de citation ayant débordé sur sa propre ligne, pas un sous-titre.
+
+    Signature **structurelle** : la ligne (préfixe de plan retiré) ferme plus de
+    parenthèses qu'elle n'en ouvre — elle referme donc une parenthèse ouverte
+    plus haut, dans la phrase du paragraphe (« G. Boniface)). », après « … at p.
+    4103 (Hon. »). Un vrai sous-titre est équilibré, même s'il contient une
+    référence (« (a) Dunmore (2001) », « A. Arbitrator’s Decision (2018), 294
+    L.A.C. (4th) 341 (G. Misra) ») — l'ancien filtre « année entre parenthèses »
+    les supprimait (mots perdus, 20398 ¶21, 20504 ¶17)."""
+    m = _HEADING.match(text)
+    body = text[m.end() - 1 :] if m else text  # `_HEADING` consomme le 1er car. du titre
+    return body.count(")") > body.count("(")
 
 
 def _peel_fragments(lines: List[tuple], cut: int, limit: int) -> int:
@@ -798,7 +806,7 @@ def _skip_printed_toc(block: List[tuple]) -> List[tuple]:
     return []
 
 
-def _split_into_headings(block: List[tuple]) -> List[str]:
+def _split_into_headings(block: List[tuple], drop_fragments: bool = False) -> List[str]:
     """Regroupe un bloc-titre en sous-titres.
 
     Retire d'abord le lead-in d'opinion (jusqu'à la dernière ligne d'auteur
@@ -826,9 +834,14 @@ def _split_into_headings(block: List[tuple]) -> List[str]:
         else:
             headings.append(t)  # préfixe, 1re ligne, ou nouveau titre non numéroté
         prev_full = _line_x1(words) > _FULL_WIDTH
-    # Écarte les fragments de citation captés à tort : parenthèses imbriquées
-    # (« … (G. Boniface)). ») ou année entre parenthèses (« … (2023), 101 R. du
-    # B. can. … ») — un vrai sous-titre n'a ni « )) » ni « (AAAA) » isolée.
+    if not drop_fragments:
+        # Sous-titres **confirmés** : on ne jette jamais rien (les fragments de
+        # citation en tête de bloc ont déjà été rendus à la prose par
+        # `_peel_fragments`) — un mot écarté ici serait perdu.
+        return headings
+    # Candidats (réconciliation seulement, ce sont des copies) : on écarte les
+    # fragments de citation probables — parenthèses imbriquées (« … (G.
+    # Boniface)). ») ou année entre parenthèses (« … (2023), 101 R. du B. can. »).
     return [h for h in headings if "))" not in h and not _CITATION_YEAR.search(h)]
 
 
@@ -1005,7 +1018,7 @@ def _extract_paragraphs(pages) -> Dict[int, "_ParaData"]:
         result[seg["n"]] = (
             blocks,
             _split_into_headings(pending),
-            _split_into_headings(pending_cand),
+            _split_into_headings(pending_cand, drop_fragments=True),
         )
         pending = tail
         pending_cand = _candidate_block(seg["lines"])
