@@ -10,14 +10,21 @@ Orchestre le pipeline complet :
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
+import tempfile
+from pathlib import Path
 
 from aligner import align
+from converter import DEFAULT_TIMEOUT, ConversionError, convert_docx_to_pdf, pdf_page_count
 from citation import CitationError, resolve_item_id
 from fetcher import fetch_pdfs, fetch_pdfs_from_files
 from parser import parse_pdf
 from renderer import DocMetadata, render_docx
+
+
+EXIT_CONVERSION = 4  # conversion .docx → PDF échouée (rien n'est écrit)
 
 
 def default_output_name(item_id: str | int) -> str:
@@ -45,7 +52,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--output",
-        help="Chemin du fichier .docx de sortie (défaut: scc_<item_id>_bilingue.docx).",
+        help=(
+            "Fichier de sortie (défaut: scc_<item_id>_bilingue.docx). Extension "
+            ".pdf → le .docx est converti par LibreOffice headless."
+        ),
+    )
+    p.add_argument(
+        "--soffice",
+        help=(
+            "Chemin de soffice pour la sortie .pdf (défaut: /opt/homebrew/bin/soffice, "
+            "sinon /Applications/LibreOffice.app/Contents/MacOS/soffice)."
+        ),
     )
     p.add_argument(
         "--pdf-en",
@@ -56,6 +73,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fallback : chemin local du PDF français (court-circuite le fetcher).",
     )
     return p
+
+
+def write_output(
+    sections, metadata: DocMetadata, output_path: str, *,
+    soffice: str | None = None, timeout: float = DEFAULT_TIMEOUT,
+) -> tuple[str, int | None]:
+    """Écrit la sortie finale ; (chemin, nb de pages — None pour un .docx).
+
+    **Rien n'apparaît à `output_path` tant que tout n'a pas réussi** : le .docx
+    est rendu dans un dossier temporaire, le PDF produit sous un nom temporaire
+    voisin, puis renommé (`os.replace`, atomique) en dernier.
+
+    Raises:
+        ConversionError: la conversion LibreOffice a échoué (→ code de sortie 4).
+    """
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = out.with_name(f".{out.name}.part{out.suffix}")
+    try:
+        if out.suffix.lower() == ".pdf":
+            with tempfile.TemporaryDirectory(prefix="scc-docx-") as tmp:
+                docx = Path(tmp, out.with_suffix(".docx").name)
+                render_docx(sections, metadata, str(docx))
+                convert_docx_to_pdf(docx, staging, soffice=soffice, timeout=timeout)
+            pages: int | None = pdf_page_count(staging)
+        else:
+            render_docx(sections, metadata, str(staging))
+            pages = None
+        os.replace(staging, out)
+    finally:
+        if staging.exists():
+            staging.unlink()
+    return str(out), pages
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -107,8 +157,12 @@ def main(argv: list[str] | None = None) -> int:
         docket_en=decision_en.docket,
         lang_order=args.lang_order,
     )
-    written = render_docx(sections, metadata, output_path)
-    print(f"Document généré : {written}")
+    try:
+        written, pages = write_output(sections, metadata, output_path, soffice=args.soffice)
+    except ConversionError as exc:
+        print(f"Erreur de conversion PDF : {exc}", file=sys.stderr)
+        return EXIT_CONVERSION
+    print(f"Document généré : {written}" + (f" ({pages} pages)" if pages else ""))
     return 0
 
 
