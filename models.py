@@ -32,6 +32,8 @@ class TextRun:
     text: str
     italic: bool = False
     bold: bool = False
+    # Appel de note de bas de page (chiffre en exposant dans le PDF, ex. « century.² »).
+    superscript: bool = False
 
 
 @dataclass
@@ -48,6 +50,10 @@ class TextBlock:
 
     runs: List[TextRun] = field(default_factory=list)
     indent: int = 0
+    # "text" (corps, citation, liste) ou "footnote" : note de bas de page rattachée
+    # au paragraphe qui porte son appel, placée après sa prose (le PDF l'imprime
+    # au bas de la page ; la lire dans le flux l'insérait au milieu d'une phrase).
+    kind: str = "text"
 
 
 @dataclass
@@ -81,6 +87,11 @@ class Section:
     # judgment delivered by\nTHE COURT — » ou « Le jugement suivant a été rendu
     # par\nLA COUR — ». Reproduite telle quelle dans le bandeau d'opinion.
     lead_in: str = ""
+    # Plage de paragraphes annoncée par la liste des motifs de la couverture
+    # (« paras. 1 to 92 »). None pour une section de repli (paragraphes hors de
+    # toute plage annoncée — voir parser._build_sections).
+    start: Optional[int] = None
+    end: Optional[int] = None
 
 
 @dataclass
@@ -96,6 +107,9 @@ class Decision:
     parties: List[Tuple[str, str]] = field(default_factory=list)  # (nom, rôle)
     coram: List[str] = field(default_factory=list)   # texte brut du CORAM
     docket: str = ""         # numéro de dossier, ex. « 40137 »
+    # Anomalies de structure relevées par le Parser (phrases en clair), ex. des
+    # paragraphes hors de toute plage annoncée. Reprises dans le rapport d'audit.
+    problems: List[str] = field(default_factory=list)
 
     @property
     def paragraphs(self) -> List[Paragraph]:
