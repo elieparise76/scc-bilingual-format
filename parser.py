@@ -562,9 +562,15 @@ def _tail_start(lines: List[tuple], baseline: float) -> int:
             break
     if counsel is None:
         return len(lines)
-    if counsel > 0 and _DISPOSITION_START.match(lines[starts[counsel - 1]][0]):
-        return starts[counsel - 1]
-    return starts[counsel]
+    first = starts[counsel]
+    # Dispositif : l'alinéa (≤ 3 lignes) juste au-dessus, en retrait de 1re ligne.
+    # Sa ligne précédente ne finit pas toujours une phrase (titre « APPENDIX »
+    # d'une annexe en image, 20315) : on ne l'exige donc pas ici.
+    for j in range(first - 1, max(0, first - 4), -1):
+        words = lines[j][1]
+        if words and words[0]["x0"] - baseline >= _INDENT_L1:
+            return j if _DISPOSITION_START.match(lines[j][0]) else first
+    return first
 
 
 # Fin de phrase, deux formes :

@@ -234,9 +234,11 @@ def _tail_zone(lines: List[_Line], baseline: float) -> int:
             break
     if counsel is None:
         return len(lines)
-    if counsel > 0 and _DISPOSITION_START.match(lines[starts[counsel - 1]].text):
-        return starts[counsel - 1]
-    return starts[counsel]
+    first = starts[counsel]
+    for j in range(first - 1, max(0, first - 4), -1):  # dispositif : ≤ 3 lignes au-dessus
+        if lines[j].x0 - baseline >= _INDENT_MIN:
+            return j if _DISPOSITION_START.match(lines[j].text) else first
+    return first
 
 
 # --------------------------------------------------------------------------- #
