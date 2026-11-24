@@ -152,3 +152,37 @@ def test_headless_wrapper_bundle(tmp_path):
     launcher2 = Path(converter._headless_launcher(str(real), cache_dir=cache))
     assert os.stat(launcher2).st_ino == os.stat(real).st_ino
     assert [p.name for p in cache.iterdir()] == [converter._WRAPPER_NAME]
+
+
+def test_sigterm_to_main_stops_libreoffice(tmp_path):
+    # Docket arrête l'outil par SIGTERM à son délai. LibreOffice tourne dans sa
+    # propre session (hors du groupe de Python) : il doit mourir quand même.
+    import signal
+    import subprocess
+
+    pidfile = tmp_path / "child.pid"
+    fake = _fake_soffice(tmp_path, f'sleep 60 & echo $! > "{pidfile}"; wait')
+    proc = subprocess.Popen([
+        sys.executable, str(ROOT / "main.py"), "20264",
+        "--pdf-en", str(ROOT / "samples/20264_en.pdf"),
+        "--pdf-fr", str(ROOT / "samples/20264_fr.pdf"),
+        "--output", str(tmp_path / "scc.pdf"), "--soffice", fake,
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(1200):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            time.sleep(0.1)
+        child = int(pidfile.read_text())
+        assert _alive(child)
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=15)
+        for _ in range(30):
+            if not _alive(child):
+                break
+            time.sleep(0.1)
+        assert not _alive(child)
+        assert not (tmp_path / "scc.pdf").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()

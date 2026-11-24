@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -247,7 +248,15 @@ def write_report(path: str, report: dict) -> None:
         json.dump(report, fh, ensure_ascii=False, indent=2)
 
 
+def _stop_on_sigterm(signum, frame) -> None:
+    """SIGTERM (délai de Docket) → SystemExit : les blocs `finally` tournent, dont
+    celui du converter qui tue LibreOffice (lancé dans sa propre session, hors
+    d'atteinte d'un kill du groupe de Python). Sans cela, soffice survivrait."""
+    raise SystemExit(128 + signum)
+
+
 def main(argv: list[str] | None = None) -> int:
+    signal.signal(signal.SIGTERM, _stop_on_sigterm)
     args = build_parser().parse_args(argv)
     report = new_report()
     try:
