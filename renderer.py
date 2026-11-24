@@ -58,6 +58,11 @@ _HEADER_TITLE_MAX = 56
 # Page 1 (couverture) : pas de juge au centre → beaucoup plus de place pour le
 # nom de cause avant de devoir le tronquer.
 _HEADER_TITLE_MAX_FIRST = 90
+# Corps de l'en-tête courant. Posé sur chaque run ET sur le style « Header » :
+# LibreOffice n'applique pas le corps des runs aux résultats de champ (PAGE,
+# STYLEREF), il prend celui du style de paragraphe — sans cela, n° de page et
+# juge sortent en 11 pt dans le PDF (Word, lui, suit les runs).
+_HEADER_FONT = Pt(9)
 
 # Texte « en retrait » (citations en bloc, listes) : corps légèrement plus petit
 # que le corps courant (11 pt) et retrait gauche croissant selon le niveau.
@@ -237,6 +242,7 @@ def _set_base_font(doc: Document) -> None:
             tabs = pPr.find(qn("w:tabs")) if pPr is not None else None
             if tabs is not None:
                 pPr.remove(tabs)
+            style.font.size = _HEADER_FONT  # champs PAGE/STYLEREF sous LibreOffice
     normal = doc.styles["Normal"]
     normal.font.size = Pt(11)
     pf = normal.paragraph_format
@@ -365,7 +371,7 @@ def _fill_header(
     paragraph.add_run("\t")
     paragraph.add_run(citation)                         # droite : citation
     for run in paragraph.runs:
-        run.font.size = Pt(9)
+        run.font.size = _HEADER_FONT
     _para_bottom_border(paragraph)
 
 
