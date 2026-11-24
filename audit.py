@@ -120,15 +120,17 @@ class AuditResult:
 class _Line:
     x0: float
     text: str
+    top: float = 0.0
+    page: int = 0
 
 
 def source_lines(pdf_bytes: bytes) -> List[_Line]:
     """Lignes du PDF (toutes pages), via `extract_text_lines` ; cache vidé par page."""
     out: List[_Line] = []
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for page in pdf.pages:
+        for pi, page in enumerate(pdf.pages):
             for ln in page.extract_text_lines(return_chars=False):
-                out.append(_Line(ln["x0"], ln["text"]))
+                out.append(_Line(ln["x0"], ln["text"], ln["top"], pi))
             page.flush_cache()
     return out
 
@@ -293,6 +295,35 @@ def _diff_segment(
     return missing, extra
 
 
+_HEADING_GAP = 34.0  # pt d'un haut de ligne au suivant : corps ≈ 28, titre isolé ≈ 38–52
+
+
+def _heading_in_running_text(seg: List[_Line], headings: List[str]) -> Optional[str]:
+    """Un sous-titre doit **commencer après un blanc** : dans le PDF, un titre est
+    un bloc isolé (≈ 50 pt au-dessus), alors qu'une ligne de prose suit la
+    précédente à l'interligne du corps (≈ 28 pt) ou d'une citation (≈ 14 pt).
+    Renvoie le 1er titre qui commence sur une ligne collée à la précédente (texte
+    du paragraphe affiché à tort comme titre), sinon None. Un début de page ne
+    se mesure pas : accepté."""
+    for h in headings:
+        hw = words(h)
+        if not hw:
+            continue
+        start = None
+        for k in range(len(seg) - 1, 0, -1):
+            lw = words(seg[k].text)
+            n = min(len(lw), len(hw))
+            if n and lw[:n] == hw[:n]:
+                start = k
+                break
+        if start is None:
+            continue
+        a, b = seg[start - 1], seg[start]
+        if a.page == b.page and b.top - a.top < _HEADING_GAP:
+            return h
+    return None
+
+
 def check_text(lang: str, pdf_bytes: bytes, decision: Decision) -> Tuple[List[Missing], List[str]]:
     """Intégralité du texte d'une langue : (pertes, problèmes)."""
     lines = source_lines(pdf_bytes)
@@ -333,6 +364,13 @@ def check_text(lang: str, pdf_bytes: bytes, decision: Decision) -> Tuple[List[Mi
         kept = [str(n)] + (_para_words(p) if p else []) + _heading_words(paras.get(n + 1))
         m, extra = _diff_segment(lang, n, seg, allowed, kept)
         missing += m
+        nxt = paras.get(n + 1)
+        if nxt is not None and nxt.headings:
+            bad = _heading_in_running_text(seg, nxt.headings)
+            if bad:
+                problems.append(
+                    f"{lang}: heading before ¶{n + 1} starts inside running text: “{bad[:80]}”"
+                )
         if extra:
             problems.append(
                 f"{lang}: ¶{n} has {len(extra)} word(s) not found at that place in the PDF: "
@@ -388,6 +426,23 @@ def check_structure(decision: Decision, lang: str) -> List[str]:
     for p in decision.paragraphs:
         if not _para_words(p):
             probs.append(f"{lang}: ¶{p.number} is empty.")
+    return probs
+
+
+def check_placement(decision: Decision, lang: str) -> List[str]:
+    """Texte mal placé (pas perdu) : un sous-titre qui termine aussi le ¶ précédent
+    (titre resté dans la prose puis promu par la réconciliation → doublon).
+    Signalé dans `problems` sans rendre la décision incomplète."""
+    probs: List[str] = []
+    by_num = {p.number: p for p in decision.paragraphs}
+    for p in decision.paragraphs:
+        prev = by_num.get(p.number - 1)
+        hw = _heading_words(p)
+        if prev is not None and hw and _para_words(prev)[-len(hw):] == hw:
+            probs.append(
+                f"{lang}: heading before ¶{p.number} is also the end of ¶{p.number - 1}: "
+                f"“{' '.join(hw[:_EXCERPT_WORDS])}”"
+            )
     return probs
 
 
@@ -508,6 +563,7 @@ def audit(
     structural: List[str] = check_pair(dec_en, dec_fr)
     for lang, pdf in (("en", pdf_en), ("fr", pdf_fr)):
         structural += check_structure(decs[lang], lang)
+        r.problems += check_placement(decs[lang], lang)
         m, notes = check_text(lang, pdf, decs[lang])
         r.missing += m
         r.problems += notes
@@ -547,6 +603,11 @@ def _audit_one(folder: str, item: str, with_docx: bool) -> dict:
             tmp.cleanup()
     d = r.to_dict()
     d["item"] = item
+    # Sous-titres par langue et par ¶ (pour comparer deux versions de l'outil).
+    d["headings"] = {
+        lang: {str(p.number): p.headings for p in dec.paragraphs if p.headings}
+        for lang, dec in (("en", dec_en), ("fr", dec_fr))
+    }
     return d
 
 

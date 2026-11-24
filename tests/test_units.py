@@ -8,13 +8,28 @@ from audit import _check_lead_in, _diff_segment, _Line, _lead_in_zone, _tail_zon
 from models import Decision, Paragraph, SectionType, TextBlock, TextRun
 
 
-def line(text: str, x0: float = 90.0):
+def line(text: str, x0: float = 90.0, top: float = 0.0, page: int = 0):
     """Ligne au format du Parser : (texte, mots)."""
     words, x = [], x0
     for t in text.split():
-        words.append({"text": t, "x0": x, "x1": x + 6 * len(t), "top": 0, "bottom": 10, "fontname": "Times"})
+        words.append({"text": t, "x0": x, "x1": x + 6 * len(t), "top": top, "bottom": top + 10,
+                      "fontname": "Times", "page": page})
         x += 6 * len(t) + 4
     return (text, words)
+
+
+def stack(*specs):
+    """Lignes empilées : (texte, x0, écart au-dessus en pt[, page]) — corps 28,
+    interligne simple 14, blanc de titre 50 ; changement de page = top remis à 100."""
+    out, top, page = [], 100.0, 0
+    for spec in specs:
+        text, x0, gap = spec[:3]
+        if len(spec) > 3 and spec[3] != page:
+            page, top = spec[3], 100.0
+        else:
+            top += gap
+        out.append(line(text, x0, top, page))
+    return out
 
 
 # --- Queue du document (dispositif + procureurs) --------------------------- #
@@ -43,13 +58,13 @@ def test_tail_not_cut_without_counsel_run():
 
 def test_last_paragraph_keeps_heading_like_tail():
     """Le dernier ¶ n'a pas de suivant : ses lignes finales ne partent pas en sous-titres."""
-    body = [
-        line("[1] First paragraph text ends here."),
-        line("[2] Last paragraph text ends here."),
-        line("Conclusion of the Matter"),
-        line("Appeal allowed.", 148),
-        line("Solicitors for the appellant: X, Toronto.", 148),
-    ]
+    body = stack(
+        ("[1] First paragraph text ends here.", 90, 0),
+        ("[2] Last paragraph text ends here.", 90, 50),
+        ("Conclusion of the Matter", 90, 52),
+        ("Appeal allowed.", 148, 52),
+        ("Solicitors for the appellant: X, Toronto.", 148, 52),
+    )
     paras = P._extract_paragraphs(body)
     text = " ".join(r.text for b in paras[2][0] for r in b.runs)
     assert "Conclusion of the Matter" in text
@@ -80,47 +95,116 @@ def test_structure_check_flags_range_mismatch():
 
 # --- Sous-titres ----------------------------------------------------------- #
 def test_heading_with_year_is_kept():
-    block = [line("(1) A Review of This Court’s Jurisprudence", 119), line("(a) Dunmore (2001)", 119)]
+    block = stack(("(1) A Review of This Court’s Jurisprudence", 119, 0), ("(a) Dunmore (2001)", 119, 49))
     assert P._split_into_headings(block) == ["(1) A Review of This Court’s Jurisprudence", "(a) Dunmore (2001)"]
 
 
 def test_citation_fragment_returns_to_prose():
-    seg = [
-        line("[79] Parliament said so (Debates, at p. 4103 (Hon."),
-        line("G. Boniface))."),
-    ]
+    seg = stack(
+        ("[79] Parliament said so (Debates, at p. 4103 (Hon.", 90, 0),
+        ("G. Boniface)).", 90, 28),
+    )
     prose, tail = P._block_split(seg, 90.0)
     assert tail == [] and len(prose) == 2
 
 
-def test_headings_after_printed_toc_are_kept():
-    block = [
-        line("ROWE J. —"),
-        line("TABLE OF CONTENTS"),
-        line("Paragraph"),
-        line("I. Overview 1"),
-        line("II. Analysis 6"),
-        line("I. Overview"),
+# --- Sous-titres par la géométrie (blancs et interlignes) ------------------- #
+def test_prose_line_like_outline_prefix_stays_in_paragraph():
+    """21317 ¶121 : la dernière ligne « (1970) (now s. 495(3) Cr. C.) … » suit la
+    précédente à l'interligne du corps : c'est de la prose, pas un titre."""
+    seg = stack(
+        ("[121] The wording of the former s. 450(3) Cr. C.", 90, 0),
+        ("(1970) (now s. 495(3) Cr. C.) must be interpreted in light of this reality.", 90, 28),
+    )
+    assert P._block_split(seg, 90.0)[1] == []
+
+
+def test_heading_set_off_by_blank_is_a_heading_whatever_its_punctuation():
+    """20276 FR ¶14 : un titre qui déborde sur une ligne finissant par « k) »."""
+    seg = stack(
+        ("[13] … non coupable d’homicide involontaire coupable.", 90, 0),
+        ("B. Cour d’appel du Nunavut, 2022 NUCA 9 (les juges Schutz, Campbell et", 90, 51),
+        ("Pentelechuk)", 119, 14),
+    )
+    prose, tail = P._block_split(seg, 90.0)
+    assert len(prose) == 1
+    assert P._split_into_headings(tail) == [
+        "B. Cour d’appel du Nunavut, 2022 NUCA 9 (les juges Schutz, Campbell et Pentelechuk)"
     ]
+
+
+def test_quoted_list_item_is_not_a_heading():
+    """20408 ¶55 / 21126 ¶28 : item d'une liste citée au retrait d'une citation."""
+    seg = stack(
+        ("[28] The issues are:", 90, 0),
+        ("1. Did the Court of Appeal have jurisdiction?", 148, 52),
+        ("2. Should this Court stay further proceedings?", 148, 40),
+    )
+    assert P._block_split(seg, 90.0)[1] == []
+    seg = stack(
+        ("[27] Mr. Winsor died. The issues follow.", 90, 0),
+        ("3. Should this Court stay further proceedings?", 148, 52),
+    )
+    assert P._block_split(seg, 90.0)[1] == []
+
+
+def test_headings_split_across_page_break():
+    seg = stack(
+        ("[9] Mr. Burke performed CPR on Mr. Winsor, but he died.", 90, 0),
+        ("III. Judgments Below", 90, 52),
+        ("A. Nunavut Court of Justice (Charlesworth J.)", 90, 0, 1),
+    )
+    prose, tail = P._block_split(seg, 90.0)
+    assert P._split_into_headings(tail) == ["III. Judgments Below", "A. Nunavut Court of Justice (Charlesworth J.)"]
+
+
+def test_unnumbered_heading_ending_with_abbreviation():
+    seg = stack(
+        ("[23] … in the accused’s trial.", 90, 0),
+        ("IV. Analysis", 90, 52),
+        ("Powers of Arrest Provided for in Section 495 Cr. C.", 119, 49),
+    )
+    prose, tail = P._block_split(seg, 90.0)
+    assert P._split_into_headings(tail) == ["IV. Analysis", "Powers of Arrest Provided for in Section 495 Cr. C."]
+
+
+def test_prose_resuming_after_quote_is_not_a_heading():
+    seg = stack(
+        ("[40] The section reads:", 90, 0),
+        ("No person shall be deprived thereof.", 148, 52),
+        ("That is the rule.", 90, 50),
+    )
+    assert P._block_split(seg, 90.0)[1] == []
+
+
+def test_headings_after_printed_toc_are_kept():
+    block = stack(
+        ("ROWE J. —", 147, 0),
+        ("TABLE OF CONTENTS", 259, 50),
+        ("Paragraph", 504, 21),
+        ("I. Overview 1", 95, 22),
+        ("II. Analysis 6", 95, 25),
+        ("I. Overview", 90, 50),
+    )
     assert P._split_into_headings(block) == ["I. Overview"]
 
 
 def test_heading_ending_with_dash_is_not_a_lead_in():
-    block = [
-        line("(3) L’article 718.201 : mauvais traitements à l’égard d’un partenaire intime —", 117),
-        line("vulnérabilité des partenaires intimes de sexe féminin", 149),
-    ]
+    block = stack(
+        ("(3) L’article 718.201 : mauvais traitements à l’égard d’un partenaire intime —", 117, 0),
+        ("vulnérabilité des partenaires intimes de sexe féminin", 149, 14),
+    )
     assert P._strip_lead_in(block) == block
 
 
 def test_lead_in_preamble_found_by_indent():
-    seg = [
-        line("[147] I would dismiss the appeal."),
-        line("The reasons of Wagner C.J. and Karakatsanis, O’Bonsawin and Moreau JJ.", 147),
-        line("were delivered by"),
-        line("KARAKATSANIS J. —", 147),
-        line("I. Overview"),
-    ]
+    seg = stack(
+        ("[147] I would dismiss the appeal.", 90, 0),
+        ("The reasons of Wagner C.J. and Karakatsanis, O’Bonsawin and Moreau JJ.", 147, 52),
+        ("were delivered by", 90, 27),
+        ("KARAKATSANIS J. —", 147, 52),
+        ("I. Overview", 90, 52),
+    )
     prose, tail = P._block_split(seg, 90.0)
     assert len(prose) == 1
 

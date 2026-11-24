@@ -826,14 +826,137 @@ def _block_split(lines: List[tuple], baseline: Optional[float] = None) -> tuple:
             cut = b + 1 if b is not None else brk
             cut = _peel_fragments(lines, cut, brk)
         return lines[:cut], lines[cut:]
-    b = _find_boundary(lines)
-    if b is None or _COLON_END.search(lines[b][0].rstrip()):
+    cut = _heading_tail_start(lines, baseline if baseline is not None else _body_baseline(lines))
+    if cut >= len(lines):
         return lines, []
-    cut = _peel_fragments(lines, b + 1, len(lines))
-    tail = lines[cut:]
-    if not tail or not _is_heading_block(tail):
-        return lines, []
-    return lines[:cut], tail
+    return lines[:cut], lines[cut:]
+
+
+# --- Sous-titres par la géométrie ----------------------------------------- #
+# Mesuré sur le corpus : le corps est à interligne double (≈ 28 pt d'un haut de
+# ligne au suivant), les citations en bloc et les sous-titres à interligne simple
+# (≈ 14 pt), et un sous-titre est **isolé par des blancs** (≈ 50 pt au-dessus et
+# au-dessous). La ponctuation de fin de ligne, elle, est un mauvais signal : un
+# titre peut finir par « k) » ou « ). », une ligne de prose par « (1970) ».
+# Écart (pt, haut de ligne à haut de ligne) au-delà duquel une ligne ouvre un bloc
+# visuel : au-dessus de l'interligne du corps (27–28) ; deux titres consécutifs
+# peuvent n'être séparés que de 38 pt (20723 FR ¶24 : « A. … / (1) … »).
+_BLOCK_GAP = 34.0
+_SINGLE_GAP = 20.0  # interligne maximal à l'intérieur d'un titre
+_MAX_HEADING_LINES = 5
+_PERIOD_END = re.compile(r"[.!][\"'”’»]*\s*$")
+# Abréviation finale qui n'est pas une fin de phrase : « … Section 495 Cr. C. »,
+# « … par. 495(3) C. cr. », « … J.A. », « … JJ. ».
+_ABBREV_END = re.compile(r"(?:\b[A-Z]\.|\b(?:JJ|cr)\.)\s*$")
+# Retrait d'une citation ou d'une énumération du corps (x0 ≈ 148+ pour une marge
+# à 90) ; les titres en retrait suspendu restent en deçà (119, 137).
+_QUOTE_INDENT = 52
+_OPEN_QUOTES = "“«\"‘'"
+
+
+# Préfixe de plan numérique « 1. », « 2. » (niveau le plus profond des plans CSC,
+# « 1. Section 25 Affords Primacy… », 20353) — absent de `_HEADING`, où il
+# confondrait les numéros de liste du corps.
+_HEADING_NUM = re.compile(r"^\s*\d{1,2}\.\s+\S")
+
+
+def _is_outline_start(text: str) -> bool:
+    return bool(_HEADING.match(text) or _HEADING_NUM.match(text))
+
+
+def _pos(words: List[dict]) -> tuple:
+    return words[0].get("page", 0), words[0]["top"]
+
+
+def _visual_starts(lines: List[tuple]) -> List[int]:
+    """Index des lignes qui ouvrent un **bloc visuel** (blanc au-dessus).
+
+    Même page : écart de haut de ligne ≥ `_BLOCK_GAP`. Changement de page :
+    l'écart ne se mesure pas ; on ouvre un bloc si la ligne précédente finit
+    une phrase (ou par « : »)."""
+    out = [0] if lines else []
+    for k in range(1, len(lines)):
+        a, b = lines[k - 1][1], lines[k][1]
+        if not a or not b:
+            continue
+        (pa, ta), (pb, tb) = _pos(a), _pos(b)
+        if pa == pb:
+            if tb - ta >= _BLOCK_GAP:
+                out.append(k)
+        elif (
+            _ends_sentence(lines[k - 1][0].rstrip())
+            or _COLON_END.search(lines[k - 1][0])
+            or _is_outline_start(lines[k][0])
+        ):
+            # Une ligne au préfixe de plan en haut de page ouvre un nouveau titre
+            # (« III. Judgments Below » en bas de page, « A. … » en haut de la
+            # suivante : deux titres, 20276) ; sinon la ligne prolonge la
+            # précédente (débordement d'un titre coupé par la page, 20554 ¶104).
+            out.append(k)
+    return out
+
+
+def _single_spaced(block: List[tuple]) -> bool:
+    for a, b in zip(block, block[1:]):
+        (pa, ta), (pb, tb) = _pos(a[1]), _pos(b[1])
+        if pa == pb and tb - ta > _SINGLE_GAP:
+            return False
+    return True
+
+
+def _heading_like(block: List[tuple], baseline: float) -> bool:
+    """Un bloc visuel est-il un sous-titre ?
+
+    Géométrie d'abord : au plus `_MAX_HEADING_LINES` lignes à interligne simple.
+    Puis le texte : préfixe de plan (« II. », « (a) », « b) ») — sauf un item de
+    liste **en retrait** finissant par « . ; : , » (fin d'un extrait de loi) — ou,
+    sans préfixe, un début alphabétique (ou guillemet ouvrant) sans point final,
+    soit court au ras de la marge (« Definition »), soit en Title Case (titre
+    anglais non numéroté qui déborde, « “Bad Faith” and “Abuse of Power” Are… »).
+    Jamais un fragment de citation (« G. Boniface)). »)."""
+    if not block or len(block) > _MAX_HEADING_LINES or not _single_spaced(block):
+        return False
+    text, words = block[0]
+    t = text.strip()
+    if not t or not words or _is_citation_fragment(t):
+        return False
+    offset = words[0]["x0"] - baseline
+    indented = offset >= _INDENT_L1
+    last = block[-1][0].rstrip()
+    if _is_outline_start(text):
+        # Item numéroté au retrait d'une citation : liste des questions en litige,
+        # extrait de loi (« 3. Should this Court stay…? », « (d) to be presumed
+        # innocent… ») — pas un titre du plan.
+        return offset < _QUOTE_INDENT
+    if not (t[:1].isalpha() or t[:1] in _OPEN_QUOTES):
+        return False
+    if _PERIOD_END.search(last) and not _ABBREV_END.search(last):
+        return False  # prose qui reprend après une citation (« That is the rule. »)
+    if t[:1].isalpha() and not indented and len(block) == 1 and _line_x1(words) <= _FULL_WIDTH:
+        return True
+    joined = " ".join(l[0].strip() for l in block).lstrip(_OPEN_QUOTES + " ")
+    return _is_title_case(joined)
+
+
+def _heading_tail_start(lines: List[tuple], baseline: float) -> int:
+    """Début du bloc de sous-titres en fin de segment (= `len(lines)` si aucun).
+
+    Suite **finale** de blocs visuels qui sont des sous-titres (`_heading_like`),
+    jamais le 1er bloc (il porte le marqueur « [N] »). Si la ligne juste avant
+    finit par « : », c'est une énumération du paragraphe, pas des titres."""
+    starts = _visual_starts(lines)
+    bounds = starts + [len(lines)]
+    cut = len(lines)
+    for bi in range(len(starts) - 1, 0, -1):
+        if not _heading_like(lines[bounds[bi] : bounds[bi + 1]], baseline):
+            break
+        cut = bounds[bi]
+    if 0 < cut < len(lines) and _COLON_END.search(lines[cut - 1][0].rstrip()):
+        return len(lines)
+    return cut
+
+
+_FR_ENUM_REF = re.compile(r"(?<![(A-Za-zÀ-ÿ])[a-z]{1,4} ?\)")  # « 1l)1 », « 1 l )1 »
 
 
 def _is_citation_fragment(text: str) -> bool:
@@ -848,6 +971,10 @@ def _is_citation_fragment(text: str) -> bool:
     les supprimait (mots perdus, 20398 ¶21, 20504 ¶17)."""
     m = _HEADING.match(text)
     body = text[m.end() - 1 :] if m else text  # `_HEADING` consomme le 1er car. du titre
+    # Les renvois français à un alinéa n'ouvrent pas de parenthèse : « 259(1)a) »,
+    # « l’al. a) » — on les retire avant de compter (sinon le vrai titre « (2)
+    # L’alinéa 259(1)a) C. cr. ne limite pas… », 19979 ¶52, passait pour un fragment).
+    body = _FR_ENUM_REF.sub("", body)
     return body.count(")") > body.count("(")
 
 
@@ -925,18 +1052,15 @@ def _split_into_headings(block: List[tuple], drop_fragments: bool = False) -> Li
     # gardés : voir `_skip_printed_toc`.
     block = _skip_printed_toc(block)
 
+    # Un sous-titre = un **bloc visuel** (lignes à interligne simple, isolées
+    # par des blancs) : ses lignes de débordement lui restent attachées, et deux
+    # titres consécutifs sont séparés par un blanc.
     headings: List[str] = []
-    prev_full = False
-    for text, words in block:
-        t = re.sub(r"\s+", " ", text).strip()
-        if not t:
-            continue
-        is_prefix = bool(_HEADING.match(text))
-        if headings and not is_prefix and prev_full:
-            headings[-1] = f"{headings[-1]} {t}"  # débordement du titre précédent
-        else:
-            headings.append(t)  # préfixe, 1re ligne, ou nouveau titre non numéroté
-        prev_full = _line_x1(words) > _FULL_WIDTH
+    bounds = _visual_starts(block) + [len(block)]
+    for a, b in zip(bounds, bounds[1:]):
+        t = re.sub(r"\s+", " ", " ".join(text for text, _w in block[a:b])).strip()
+        if t:
+            headings.append(t)
     if not drop_fragments:
         # Sous-titres **confirmés** : on ne jette jamais rien (les fragments de
         # citation en tête de bloc ont déjà été rendus à la prose par
@@ -1046,33 +1170,35 @@ def _lines_to_blocks(lines: List[tuple], baseline: float) -> List[TextBlock]:
 def _candidate_block(lines: List[tuple]) -> List[tuple]:
     """Bloc-titre **permissif** en fin de segment (avant le marqueur suivant).
 
-    Trouvé en **remontant** : la dernière ligne (juste avant « [N] ») est toujours
-    incluse — c'est le titre ou sa dernière ligne de débordement ; on continue de
-    remonter sur les lignes au **préfixe de plan** et sur les lignes qui ne
-    **terminent pas** une phrase (débordements de titre, titre non numéroté qui
-    déborde) ; on s'arrête à la 1re ligne de **prose** finissant une phrase.
-
-    Récupère les titres que `_block_split` rejette (garde `_is_heading_block`, ou
-    frontière placée sur un débordement finissant par « ). », ex. « (la juge
-    Dysart). »). N'est utilisé qu'en **réconciliation** (l'autre langue confirme)."""
-    block: List[tuple] = []
-    for text, words in reversed(lines):
-        if _LINE_MARKER.match(text):
-            break  # ne pas avaler la ligne du marqueur « [N] »
-        t = text.rstrip()
-        ends = _ends_sentence(t) or bool(_COLON_END.search(t))
-        if block and not _HEADING.match(text) and ends:
-            break  # ligne de prose au-dessus du bloc de titres
-        block.append((text, words))
-    block.reverse()
-    return block
+    Les blocs visuels finaux à interligne simple, sans test de texte (titres
+    français en casse de phrase, non numérotés, que `_heading_like` refuse).
+    N'est utilisé qu'en **réconciliation**, quand l'autre langue a un titre
+    confirmé au même numéro (`aligner._reconcile_headings`)."""
+    starts = _visual_starts(lines)
+    bounds = starts + [len(lines)]
+    cut = len(lines)
+    for bi in range(len(starts) - 1, 0, -1):
+        block = lines[bounds[bi] : bounds[bi + 1]]
+        if (
+            len(block) > _MAX_HEADING_LINES
+            or not _single_spaced(block)
+            or _is_citation_fragment(block[0][0])
+            or _PERIOD_END.search(block[-1][0].rstrip())
+        ):
+            break
+        cut = bounds[bi]
+    if 0 < cut < len(lines) and _COLON_END.search(lines[cut - 1][0].rstrip()):
+        return []
+    return lines[cut:]
 
 
 def _body_lines(pages) -> List[tuple]:
     """Lignes (texte, mots avec police) de tout le document, page par page."""
     body_lines: List[tuple] = []
-    for p in pages:
+    for pi, p in enumerate(pages):
         for row in _lines(p.extract_words(extra_attrs=["fontname"])):
+            for w in row["words"]:
+                w["page"] = pi  # la géométrie des blocs compare des lignes de même page
             body_lines.append((row["text"], row["words"]))
         p.flush_cache()  # mémoire : les caches de pdfplumber pèsent lourd
     return body_lines
