@@ -596,7 +596,6 @@ _COLON_END = re.compile(r":\s*$")
 # « … para. 38.] », dont le « [ » est sur une ligne précédente). Sans cela la
 # frontière remontait au « : » d'introduction de la citation (20694 ¶67).
 _BRACKET_NOTE_END = re.compile(r"\[[^\[\]]*[.!?]\]\s*$")
-_DASH_END = re.compile(r"—\s*$")  # ligne d'auteur d'opinion (lead-in)
 # Ligne d'**attribution d'une opinion** : entièrement en CAPITALES, finissant par
 # « — » (« LA JUGE MOREAU — », « MARTIN J. — », « THE COURT — »). L'absence de
 # minuscule la distingue des nombreuses lignes de prose, de sommaire (mots-clés)
@@ -648,8 +647,12 @@ def _find_boundary(lines: List[tuple]) -> Optional[int]:
 def _strip_lead_in(block: List[tuple]) -> List[tuple]:
     """Retire le lead-in d'opinion (jusqu'à la dernière ligne d'auteur « — »)."""
     start = 0
-    for i, (text, _w) in enumerate(block):
-        if _DASH_END.search(text.rstrip()):
+    for i in range(len(block)):
+        # Ligne d'auteur seulement (capitales, ou casse mixte après « … by ») —
+        # pas n'importe quelle ligne finissant par « — » : un sous-titre peut
+        # finir ainsi (« (3) L’article 718.201 : mauvais traitements … — / vulnérabilité… »,
+        # 21699 ¶230) et sa 1re ligne était alors retirée avec le « lead-in ».
+        if _is_author_line(block, i):
             start = i + 1
     return block[start:]
 
