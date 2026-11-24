@@ -342,23 +342,63 @@ def _clean_author(author: str) -> str:
     return a
 
 
-def _find_coram_page(pages):
-    for p in pages[:5]:
+def _find_coram_page(pages) -> Optional[int]:
+    """Index de la page portant le CORAM (parmi les 5 premières), ou None."""
+    for i, p in enumerate(pages[:5]):
         if "CORAM" in (p.extract_text() or ""):
-            return p
+            return i
     return None
+
+
+# Nombre maximal de pages, après celle du CORAM, sur lesquelles la liste des
+# motifs peut se poursuivre (garde-fou si la ligne « NOTE » manque).
+_OPINION_BLOCK_MAX_PAGES = 3
+
+
+def _opinion_block_rows(pages, coram_idx: int) -> List[dict]:
+    """Lignes du bloc CORAM → « NOTE », **à cheval sur plusieurs pages**.
+
+    La liste des motifs déborde de la page du CORAM quand le banc est long ou
+    qu'il y a plusieurs opinions (2025 CSC 27, item 21150 : « DISSENTING
+    REASONS: Jamal J. … (paras. 144 to 297) » est en haut de la page 2, avant la
+    ligne « NOTE: »). Lire la seule page du CORAM perdait silencieusement toute
+    opinion listée après le saut de page.
+
+    Fin du bloc : la ligne « NOTE » (avertissement de révision) ou une note
+    « * ». Si elle manque, on ne poursuit sur la page suivante que si celle-ci
+    **commence** par la suite de la liste (libellé d'opinion ou plage de
+    paragraphes) — sinon on s'arrête au bas de la page courante."""
+    rows: List[dict] = []
+    last = min(len(pages), coram_idx + 1 + _OPINION_BLOCK_MAX_PAGES)
+    for pi in range(coram_idx, last):
+        page_rows = _lines(pages[pi].extract_words())
+        if pi > coram_idx:
+            first = page_rows[0]["text"] if page_rows else ""
+            if not (
+                first.startswith("NOTE")
+                or _LABEL_KEYWORD.search(first)
+                or _PARA_RANGE.search(first)
+                or re.match(r"^\(?par", first, re.IGNORECASE)
+            ):
+                break
+        for r in page_rows:
+            if r["text"].startswith("NOTE") or r["text"].startswith("*"):
+                return rows
+            rows.append(r)
+    return rows
 
 
 def _parse_opinions(pages) -> Tuple[List[_Opinion], List[str]]:
     """Retourne (opinions, coram) : liste des opinions structurées et texte brut du CORAM.
 
     Le CORAM est capturé depuis la ligne « CORAM: … » et ses éventuelles lignes
-    de continuation (avant le 1er label d'opinion)."""
-    page = _find_coram_page(pages)
-    if page is None:
+    de continuation (avant le 1er label d'opinion). Le bloc est lu jusqu'à la
+    ligne « NOTE », y compris sur les pages suivantes (`_opinion_block_rows`)."""
+    coram_idx = _find_coram_page(pages)
+    if coram_idx is None:
         return [], []
 
-    rows = _lines(page.extract_words())
+    rows = _opinion_block_rows(pages, coram_idx)
     # Région du bloc : entre la ligne CORAM et la ligne NOTE/note de bas (*).
     block: List[dict] = []
     seen_coram = False
@@ -372,8 +412,6 @@ def _parse_opinions(pages) -> Tuple[List[_Opinion], List[str]]:
                 if after:
                     coram_raw.append(after)
             continue
-        if r["text"].startswith("NOTE") or r["text"].startswith("*"):
-            break
         block.append(r)
 
     opinions: List[_Opinion] = []
