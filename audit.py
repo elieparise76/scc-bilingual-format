@@ -517,14 +517,14 @@ def _audit_one(folder: str, item: str, with_docx: bool) -> dict:
     dec_en, dec_fr = parse_pdf(pdf_en), parse_pdf(pdf_fr)
     r = format_result(dec_en, dec_fr)
     if r.format_ok:
-        align(dec_fr, dec_en)
+        sections = align(dec_fr, dec_en)
         docx_path = None
         tmp = None
         if with_docx:
             import main as M
 
             tmp = tempfile.TemporaryDirectory()
-            docx_path = M.write_docx(dec_en, dec_fr, os.path.join(tmp.name, "out.docx"), align_first=False)
+            docx_path = M.write_docx(sections, dec_en, dec_fr, os.path.join(tmp.name, "out.docx"))
         r = audit(pdf_en, pdf_fr, dec_en, dec_fr, docx_path)
         if tmp:
             tmp.cleanup()
