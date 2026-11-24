@@ -533,6 +533,22 @@ def _line_runs(words: List[dict]) -> List[TextRun]:
     return runs
 
 
+# Mot coupé au trait d'union en fin de ligne (« decision- / maker », « c. C- / 47 ») :
+# on recolle sans espace. Lettre ou chiffre avant le trait (pas un tiret isolé).
+_LINE_END_HYPHEN = re.compile(r"[^\W_]-$")
+
+
+def _join_lines(lines: List[List[dict]]) -> List[TextRun]:
+    """Runs de plusieurs lignes ; pas d'espace après un trait d'union de fin de ligne
+    (sinon « decision- maker », et « R.S.C. 1985, c. C- 47 » n'était pas lié)."""
+    runs: List[TextRun] = []
+    for i, words in enumerate(lines):
+        runs.extend(_line_runs(words))
+        if i + 1 < len(lines) and words and _LINE_END_HYPHEN.search(words[-1]["text"]) and runs:
+            runs[-1].text = runs[-1].text.rstrip()
+    return runs
+
+
 def _normalize_runs(runs: List[TextRun]) -> List[TextRun]:
     """Espaces simples, fusion des fragments voisins de même style, bords nettoyés."""
     out: List[TextRun] = []
@@ -1182,12 +1198,10 @@ def _lines_to_blocks(lines: List[tuple], baseline: float) -> List[TextBlock]:
     marqueur que des runs, juste avant de les normaliser."""
     blocks: List[TextBlock] = []
     for gi, grp in enumerate(_group_indent_blocks(lines, baseline)):
-        runs: List[TextRun] = []
-        for li, words in enumerate(grp["lines"]):
-            if gi == 0 and li == 0 and words and _BARE_MARK.fullmatch(words[0]["text"]):
-                words = words[1:]  # retire le mot-marqueur « [N] »
-            runs.extend(_line_runs(words))
-        runs = _normalize_runs(runs)
+        lines = list(grp["lines"])
+        if gi == 0 and lines and lines[0] and _BARE_MARK.fullmatch(lines[0][0]["text"]):
+            lines[0] = lines[0][1:]  # retire le mot-marqueur « [N] »
+        runs = _normalize_runs(_join_lines(lines))
         if runs:
             blocks.append(TextBlock(runs=runs, indent=grp["level"]))
     return blocks
@@ -1324,7 +1338,7 @@ def _extract_paragraphs(body_lines: List[tuple]) -> Dict[int, "_ParaData"]:
         key = (note["num"], note["page"])
         hits = [s["n"] for s in segments if key in s["calls"] and s["n"] <= note["seg"]]
         target = hits[-1] if hits else note["seg"]
-        runs = _normalize_runs([r for _t, w in note["lines"] for r in _line_runs(w)])
+        runs = _normalize_runs(_join_lines([w for _t, w in note["lines"]]))
         if runs:
             result[target][0].append(TextBlock(runs=runs, indent=1, kind="footnote"))
     return result

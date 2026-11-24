@@ -314,3 +314,9 @@ def test_footnote_leaves_running_text_and_follows_its_call():
     assert len(notes) == 1 and "".join(r.text for r in notes[0].runs).startswith("2 For Alberta")
     assert any(r.superscript and r.text.strip() == "2" for r in blocks2[0].runs)
     assert not any(b.kind == "footnote" for b in paras[1][0])
+
+
+def test_hyphen_at_line_end_is_rejoined_without_space():
+    lines = stack(("[1] The decision-", 90, 0), ("maker relied on R.S.C. 1985, c. C-", 90, 28), ("47 as amended — and", 90, 28), ("so on.", 90, 28))
+    text = " ".join(r.text for b in P._lines_to_blocks(lines, 90.0) for r in b.runs)
+    assert "decision-maker relied" in text and "c. C-47 as" in text and "— and so on." in text
