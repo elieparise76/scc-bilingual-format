@@ -16,10 +16,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import audit
 from aligner import align
+from converter import DEFAULT_TIMEOUT, ConversionError, convert_docx_to_pdf, pdf_page_count
 from citation import CitationError, resolve_item_id
 from fetcher import fetch_pdfs, fetch_pdfs_from_files
 from models import AlignedSection, Decision
@@ -31,6 +33,7 @@ EXIT_OK = 0          # écrit et complet
 EXIT_ERROR = 1       # toute autre erreur
 EXIT_FORMAT = 2      # pas le nouveau format (rien n'est écrit)
 EXIT_INCOMPLETE = 3  # du texte manque (rien n'est écrit)
+EXIT_CONVERSION = 4  # conversion .docx → PDF échouée (rien n'est écrit)
 
 
 def default_output_name(item_id: str | int) -> str:
@@ -58,7 +61,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--output",
-        help="Chemin du fichier .docx de sortie (défaut: scc_<item_id>_bilingue.docx).",
+        help=(
+            "Fichier de sortie (défaut: scc_<item_id>_bilingue.docx). Extension "
+            ".pdf → le .docx est converti par LibreOffice headless."
+        ),
+    )
+    p.add_argument(
+        "--soffice",
+        help=(
+            "Chemin de soffice pour la sortie .pdf (défaut: /opt/homebrew/bin/soffice, "
+            "sinon /Applications/LibreOffice.app/Contents/MacOS/soffice)."
+        ),
     )
     p.add_argument(
         "--pdf-en",
@@ -142,15 +155,35 @@ def write_docx(
     return render_docx(sections, build_metadata(dec_en, dec_fr, lang_order), path)
 
 
-def finalize_output(docx_path: str, output_path: str, report: dict) -> str:
+def finalize_output(
+    docx_path: str, output_path: str, report: dict, *,
+    soffice: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT,
+) -> str:
     """Livre le .docx **vérifié** à son emplacement final ; renvoie le chemin écrit.
 
-    Point d'extension : la sortie `.pdf` (conversion LibreOffice, code de sortie
-    4) se branche ici. Appelée seulement quand l'audit est complet, si bien
-    qu'aucun fichier de sortie n'existe pour un autre code que 0."""
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    shutil.move(docx_path, output_path)
-    return output_path
+    Sortie `.pdf` : le .docx audité est converti par LibreOffice headless sous un
+    nom temporaire voisin, puis renommé (`os.replace`, atomique) en dernier ;
+    `report["pages"]` reçoit le nombre de pages. Appelée seulement quand l'audit
+    est complet, si bien qu'aucun fichier de sortie n'existe pour un autre code
+    que 0.
+
+    Raises:
+        ConversionError: la conversion LibreOffice a échoué (→ code de sortie 4).
+    """
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.suffix.lower() != ".pdf":
+        shutil.move(docx_path, str(out))
+        return str(out)
+    staging = out.with_name(f".{out.name}.part.pdf")
+    try:
+        convert_docx_to_pdf(Path(docx_path), staging, soffice=soffice, timeout=timeout)
+        report["pages"] = pdf_page_count(staging)
+        os.replace(staging, out)
+    finally:
+        if staging.exists():
+            staging.unlink()
+    return str(out)
 
 
 def run(args: argparse.Namespace, report: dict) -> int:
@@ -192,7 +225,13 @@ def run(args: argparse.Namespace, report: dict) -> int:
         report.update(_result_fields(result))
         if not result.complete:
             return EXIT_INCOMPLETE
-        report["output"] = finalize_output(docx_path, output_path, report)
+        try:
+            report["output"] = finalize_output(
+                docx_path, output_path, report, soffice=getattr(args, "soffice", None)
+            )
+        except ConversionError as exc:
+            report["problems"].append(f"PDF conversion failed: {exc}")
+            return EXIT_CONVERSION
     return EXIT_OK
 
 
@@ -222,11 +261,14 @@ def main(argv: list[str] | None = None) -> int:
         write_report(args.report, report)
 
     if code == EXIT_OK:
-        print(f"Document généré : {report['output']}")
+        pages = report.get("pages")
+        print(f"Document généré : {report['output']}" + (f" ({pages} pages)" if pages else ""))
     elif code == EXIT_FORMAT:
         print("Format non reconnu (couverture illisible) : rien n'est écrit.", file=sys.stderr)
     elif code == EXIT_INCOMPLETE:
         print("Texte incomplet : rien n'est écrit.", file=sys.stderr)
+    elif code == EXIT_CONVERSION:
+        print("Conversion PDF échouée : rien n'est écrit.", file=sys.stderr)
     for p in report["problems"][:20]:
         print(f"  - {p}", file=sys.stderr)
     return code

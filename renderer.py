@@ -58,6 +58,11 @@ _HEADER_TITLE_MAX = 56
 # Page 1 (couverture) : pas de juge au centre → beaucoup plus de place pour le
 # nom de cause avant de devoir le tronquer.
 _HEADER_TITLE_MAX_FIRST = 90
+# Corps de l'en-tête courant. Posé sur chaque run ET sur le style « Header » :
+# LibreOffice n'applique pas le corps des runs aux résultats de champ (PAGE,
+# STYLEREF), il prend celui du style de paragraphe — sans cela, n° de page et
+# juge sortent en 11 pt dans le PDF (Word, lui, suit les runs).
+_HEADER_FONT = Pt(9)
 
 # Texte « en retrait » (citations en bloc, listes) : corps légèrement plus petit
 # que le corps courant (11 pt) et retrait gauche croissant selon le niveau.
@@ -93,6 +98,40 @@ _NOTICE = {
 # Taquet droit (avec points de conduite) pour la table des matières, dans une
 # cellule = largeur de texte de la cellule (_COL_W moins le gap intérieur).
 _TOC_TAB = Emu(_COL_W - _CELL_GAP)
+
+
+class RenderError(ValueError):
+    """Les sections ne permettent pas un document bilingue complet (aucune
+    opinion, opinion sans paragraphe, ou une langue entièrement absente d'une
+    opinion). Levée **avant** toute écriture : jamais de plantage obscur
+    (IndexError) ni de colonne vide écrite en silence."""
+
+
+def _check_renderable(sections: List[AlignedSection]) -> None:
+    """Refuse ce qui donnerait un document vide ou une colonne vide.
+
+    Cas réels (corpus) : décisions dont les numéros de paragraphe sont des
+    images (20755, 20760, 20869, 21149), jugement oral sans motifs numérotés
+    (21746), motifs à suivre (21506) → l'Aligner ne renvoie aucune section.
+    Un paragraphe isolé absent d'un côté reste rendu (« — ») : c'est au
+    vérificateur de complétude d'en juger ; ici on refuse seulement une
+    langue **entièrement** absente d'une opinion."""
+    if not sections:
+        raise RenderError(
+            "Aucun paragraphe numéroté trouvé (ni en anglais ni en français) : "
+            "rien à mettre en regard."
+        )
+    for sec in sections:
+        who = sec.author_en or sec.author_fr or sec.type.value
+        if not sec.pairs:
+            raise RenderError(f"L'opinion « {who} » n'a aucun paragraphe.")
+        for lang, name in (("en", "anglais"), ("fr", "français")):
+            if all(getattr(pair, lang) is None for pair in sec.pairs):
+                raise RenderError(
+                    f"L'opinion « {who} » n'a aucun paragraphe en {name} "
+                    f"(¶{sec.pairs[0].number}–{sec.pairs[-1].number}) : "
+                    "la colonne serait vide."
+                )
 
 
 @dataclass
@@ -237,6 +276,7 @@ def _set_base_font(doc: Document) -> None:
             tabs = pPr.find(qn("w:tabs")) if pPr is not None else None
             if tabs is not None:
                 pPr.remove(tabs)
+            style.font.size = _HEADER_FONT  # champs PAGE/STYLEREF sous LibreOffice
     normal = doc.styles["Normal"]
     normal.font.size = Pt(11)
     pf = normal.paragraph_format
@@ -365,7 +405,7 @@ def _fill_header(
     paragraph.add_run("\t")
     paragraph.add_run(citation)                         # droite : citation
     for run in paragraph.runs:
-        run.font.size = Pt(9)
+        run.font.size = _HEADER_FONT
     _para_bottom_border(paragraph)
 
 
@@ -735,7 +775,12 @@ def render_docx(
 
     Returns:
         Le chemin du fichier écrit.
+
+    Raises:
+        RenderError: aucune section, opinion vide ou langue entièrement absente
+        d'une opinion (rien n'est écrit).
     """
+    _check_renderable(sections)
     lang_left = metadata.lang_order
     unanimous = len(sections) == 1
 
