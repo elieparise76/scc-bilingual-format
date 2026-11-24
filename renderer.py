@@ -100,6 +100,40 @@ _NOTICE = {
 _TOC_TAB = Emu(_COL_W - _CELL_GAP)
 
 
+class RenderError(ValueError):
+    """Les sections ne permettent pas un document bilingue complet (aucune
+    opinion, opinion sans paragraphe, ou une langue entièrement absente d'une
+    opinion). Levée **avant** toute écriture : jamais de plantage obscur
+    (IndexError) ni de colonne vide écrite en silence."""
+
+
+def _check_renderable(sections: List[AlignedSection]) -> None:
+    """Refuse ce qui donnerait un document vide ou une colonne vide.
+
+    Cas réels (corpus) : décisions dont les numéros de paragraphe sont des
+    images (20755, 20760, 20869, 21149), jugement oral sans motifs numérotés
+    (21746), motifs à suivre (21506) → l'Aligner ne renvoie aucune section.
+    Un paragraphe isolé absent d'un côté reste rendu (« — ») : c'est au
+    vérificateur de complétude d'en juger ; ici on refuse seulement une
+    langue **entièrement** absente d'une opinion."""
+    if not sections:
+        raise RenderError(
+            "Aucun paragraphe numéroté trouvé (ni en anglais ni en français) : "
+            "rien à mettre en regard."
+        )
+    for sec in sections:
+        who = sec.author_en or sec.author_fr or sec.type.value
+        if not sec.pairs:
+            raise RenderError(f"L'opinion « {who} » n'a aucun paragraphe.")
+        for lang, name in (("en", "anglais"), ("fr", "français")):
+            if all(getattr(pair, lang) is None for pair in sec.pairs):
+                raise RenderError(
+                    f"L'opinion « {who} » n'a aucun paragraphe en {name} "
+                    f"(¶{sec.pairs[0].number}–{sec.pairs[-1].number}) : "
+                    "la colonne serait vide."
+                )
+
+
 @dataclass
 class DocMetadata:
     """Métadonnées de page de garde / en-tête, dans les deux langues."""
@@ -741,7 +775,12 @@ def render_docx(
 
     Returns:
         Le chemin du fichier écrit.
+
+    Raises:
+        RenderError: aucune section, opinion vide ou langue entièrement absente
+        d'une opinion (rien n'est écrit).
     """
+    _check_renderable(sections)
     lang_left = metadata.lang_order
     unanimous = len(sections) == 1
 
