@@ -81,6 +81,11 @@ class Section:
     # judgment delivered by\nTHE COURT — » ou « Le jugement suivant a été rendu
     # par\nLA COUR — ». Reproduite telle quelle dans le bandeau d'opinion.
     lead_in: str = ""
+    # Plage de paragraphes annoncée par la liste des motifs de la couverture
+    # (« paras. 1 to 92 »). None pour une section de repli (paragraphes hors de
+    # toute plage annoncée — voir parser._build_sections).
+    start: Optional[int] = None
+    end: Optional[int] = None
 
 
 @dataclass
@@ -96,6 +101,9 @@ class Decision:
     parties: List[Tuple[str, str]] = field(default_factory=list)  # (nom, rôle)
     coram: List[str] = field(default_factory=list)   # texte brut du CORAM
     docket: str = ""         # numéro de dossier, ex. « 40137 »
+    # Anomalies de structure relevées par le Parser (phrases en clair), ex. des
+    # paragraphes hors de toute plage annoncée. Reprises dans le rapport d'audit.
+    problems: List[str] = field(default_factory=list)
 
     @property
     def paragraphs(self) -> List[Paragraph]:

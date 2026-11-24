@@ -6,7 +6,7 @@ regroupant le résultat par section (avec l'auteur dans les deux langues).
 
 from __future__ import annotations
 
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from models import AlignedSection, Decision, Paragraph, ParagraphPair, Section
 
@@ -33,12 +33,55 @@ def _reconcile_headings(
     **promeut le candidat** de l'autre langue (extraction permissive, l'autre
     langue servant de vérité terrain). On ne touche pas aux ¶ où les deux ont
     déjà détecté un sous-titre."""
-    for n in set(fr_paras) & set(en_paras):
+    for n in sorted(set(fr_paras) & set(en_paras)):
         fr, en = fr_paras[n], en_paras[n]
         if fr.headings and not en.headings and en.heading_candidates:
             en.headings = en.heading_candidates
+            _drop_duplicate_tail(en_paras.get(n - 1), en.headings)
         elif en.headings and not fr.headings and fr.heading_candidates:
             fr.headings = fr.heading_candidates
+            _drop_duplicate_tail(fr_paras.get(n - 1), fr.headings)
+
+
+def _drop_duplicate_tail(prev: Optional[Paragraph], headings: List[str]) -> None:
+    """Retire du ¶ précédent la copie exacte d'un sous-titre promu.
+
+    Un sous-titre que le Parser n'a pas reconnu dans une langue (ex. « “Bad
+    Faith” and “Abuse of Power” Are… », écarté car il commence par un guillemet)
+    est resté **à la fin du paragraphe précédent** ; le promouvoir depuis les
+    candidats le dupliquerait (prose de ¶N-1 *et* titre de ¶N). On ne retire que
+    si la fin du ¶ précédent est **exactement** ce titre, mot pour mot (jetons
+    séparés par des espaces) — sinon on ne touche à rien : rien ne se perd."""
+    if prev is None or not prev.blocks:
+        return
+    target = " ".join(headings).split()
+    if not target:
+        return
+    tokens = " ".join("".join(r.text for r in b.runs) for b in prev.blocks).split()
+    if len(tokens) <= len(target) or tokens[-len(target):] != target:
+        return
+    remaining = len(target)
+    while remaining and prev.blocks:
+        block = prev.blocks[-1]
+        while remaining and block.runs:
+            run = block.runs[-1]
+            toks = run.text.rstrip().split(" ")
+            # Jetons du run (le run peut finir/commencer au milieu d'espaces).
+            words = [t for t in toks if t]
+            take = min(remaining, len(words))
+            keep = words[: len(words) - take]
+            remaining -= take
+            if keep:
+                lead = " " if run.text[:1] == " " else ""
+                run.text = lead + " ".join(keep)
+                break
+            block.runs.pop()
+        if not block.runs:
+            prev.blocks.pop()
+        elif remaining == 0:
+            block.runs[-1].text = block.runs[-1].text.rstrip()
+    prev.runs = [r for b in prev.blocks for r in b.runs]
+    prev.text = " ".join("".join(r.text for r in b.runs) for b in prev.blocks).strip()
 
 
 def align(decision_fr: Decision, decision_en: Decision) -> List[AlignedSection]:

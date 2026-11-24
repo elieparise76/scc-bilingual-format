@@ -53,15 +53,24 @@ _HEADING = re.compile(
     r"^\s*(?:[IVXL]+\.|[A-Z]\.|\(?\d+\)|\(?[a-z]\)|\(?[ivxl]+\))\s+\S"
 )
 
-# Queue à retirer du dernier paragraphe : dispositif puis liste des procureurs.
-# Dispositif : « Appeal allowed », « Pourvoi accueilli »… (Majuscule volontaire
-# pour ne pas confondre avec « the appeal » / « le pourvoi » dans le texte).
-_DISPOSITION = re.compile(
-    r"\b(?:Appeals?|Pourvois?)\b[^.]{0,90}?"
-    r"\b(?:allowed|dismissed|accueillis?|rejetés?|accueilli|rejeté)\b"
+# Queue du document, après le dernier paragraphe : dispositif (« Appeal
+# dismissed… », « Pourvoi accueilli… », « Judgment accordingly. ») puis liste des
+# procureurs (« Solicitors for the appellant: … », « Procureurs de l'intimée : … »).
+# Repérage **structurel**, ligne à ligne (voir `_tail_start`) : chacun ouvre un
+# alinéa (retrait de 1re ligne après une fin de phrase) ; les procureurs forment
+# une suite d'alinéas qui court jusqu'à la fin du document ; le dispositif est
+# l'alinéa juste avant. Les motifs ne sont testés **qu'en début d'alinéa** — jamais
+# n'importe où dans le texte (« the Court of Appeal dismissed… », « le Procureur
+# général… » au fil de la prose ne coupent donc rien).
+_COUNSEL_START = re.compile(
+    r"^\s*(?:Solicitors?|Procureur(?:e|es|s)?|Counsel|Avocat(?:e|es|s)?)\b"
 )
-# Bloc des avocats/procureurs (toujours en toute fin).
-_COUNSEL = re.compile(r"\b(?:Solicitors?|Procureurs?|Counsel|Avocats?)\b")
+_DISPOSITION_START = re.compile(
+    r"^\s*(?:Appeals?|Pourvois?|Cross-appeals?|Appels?\s+incidents?|Judgment|"
+    r"Jugement|Motions?|Requêtes?|Applications?|Demandes?|References?|Renvois?|"
+    r"Questions?|Orders?|Ordonnances?)\b"
+)
+_BLOCK_PREV_END = re.compile(r"[.:;]\s*$")
 _LABEL_KEYWORD = re.compile(
     r"\b(REASONS|MOTIFS|JUDGMENT|JUGEMENT|DISSENTING|CONCURRING|"
     r"DISSIDENT|CONCORDANT|JOINT|CONJOINT)\b",
@@ -496,16 +505,42 @@ def _runs_text(runs: List[TextRun]) -> str:
     return "".join(r.text for r in runs)
 
 
-def _tail_cut_index(text: str) -> int:
-    """Position où couper le dernier paragraphe (dispositif + procureurs)."""
-    counsel = _COUNSEL.search(text)
-    region = text[: counsel.start()] if counsel else text
-    disp = _DISPOSITION.search(region)
-    if disp:
-        return disp.start()
-    if counsel:
-        return counsel.start()
-    return len(text)
+def _block_starts(lines: List[tuple], baseline: float) -> List[int]:
+    """Index des lignes qui **ouvrent un alinéa** : retrait de 1re ligne (x0 au
+    niveau d'une citation, ~148) juste après une ligne finissant par « . : ; »."""
+    out = []
+    for k in range(1, len(lines)):
+        text, words = lines[k]
+        if (
+            words
+            and words[0]["x0"] - baseline >= _INDENT_L1
+            and _BLOCK_PREV_END.search(lines[k - 1][0].rstrip())
+        ):
+            out.append(k)
+    return out
+
+
+def _tail_start(lines: List[tuple], baseline: float) -> int:
+    """Index de la 1re ligne de la **queue** du document dans le dernier segment
+    (dispositif + procureurs), ou `len(lines)` s'il n'y en a pas.
+
+    Procureurs = la plus longue suite **finale** d'alinéas commençant par
+    « Solicitor(s) / Procureur(e)(s) / Counsel / Avocat(e)(s) » (ils courent
+    jusqu'à la fin du document). Dispositif = l'alinéa **juste avant**, s'il
+    commence par un mot de dispositif (`_DISPOSITION_START`). Sans procureurs,
+    rien n'est coupé : mieux vaut garder un dispositif que perdre du texte."""
+    starts = _block_starts(lines, baseline)
+    counsel = None
+    for idx in range(len(starts) - 1, -1, -1):
+        if _COUNSEL_START.match(lines[starts[idx]][0]):
+            counsel = idx
+        else:
+            break
+    if counsel is None:
+        return len(lines)
+    if counsel > 0 and _DISPOSITION_START.match(lines[starts[counsel - 1]][0]):
+        return starts[counsel - 1]
+    return starts[counsel]
 
 
 # Fin de phrase, deux formes :
@@ -687,14 +722,35 @@ def _block_split(lines: List[tuple]) -> tuple:
     if brk is not None:
         b = _find_boundary(lines[:brk])
         cut = b + 1 if b is not None else brk
+        cut = _peel_fragments(lines, cut, brk)
         return lines[:cut], lines[cut:]
     b = _find_boundary(lines)
     if b is None or _COLON_END.search(lines[b][0].rstrip()):
         return lines, []
-    tail = lines[b + 1 :]
-    if not _is_heading_block(tail):
+    cut = _peel_fragments(lines, b + 1, len(lines))
+    tail = lines[cut:]
+    if not tail or not _is_heading_block(tail):
         return lines, []
-    return lines[: b + 1], tail
+    return lines[:cut], tail
+
+
+def _is_citation_fragment(text: str) -> bool:
+    """Fin de citation ayant débordé sur sa propre ligne, pas un sous-titre :
+    parenthèses imbriquées (« G. Boniface)). ») ou année seule entre parenthèses
+    (« (2023), 101 R. du B. can. … »)."""
+    return "))" in text or bool(_CITATION_YEAR.search(text))
+
+
+def _peel_fragments(lines: List[tuple], cut: int, limit: int) -> int:
+    """Rend à la prose les fragments de citation en tête du bloc-titre.
+
+    « G. Boniface)). » ressemble à un titre (préfixe « G. ») et `_find_boundary`
+    l'ignore donc ; il finit pourtant la dernière phrase du paragraphe. Autrefois
+    capté comme sous-titre puis **écarté** par le filtre de `_split_into_headings`
+    (mots perdus, ¶79 du 20701) ; on le laisse désormais dans le paragraphe."""
+    while cut < limit and _is_citation_fragment(lines[cut][0]):
+        cut += 1
+    return cut
 
 
 _FULL_WIDTH = 490  # x1 au-delà duquel une ligne est « pleine » (donc déborde)
@@ -710,6 +766,38 @@ def _line_x1(words: List[dict]) -> float:
     return max((w["x1"] for w in words), default=0.0)
 
 
+_TOC_PAGE_NO = re.compile(r"\s+\d+\s*$")  # n° de paragraphe d'une entrée de table
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _skip_printed_toc(block: List[tuple]) -> List[tuple]:
+    """Retire la table des matières imprimée d'un bloc-titre, garde ce qui suit.
+
+    Les entrées de la table finissent par un numéro de paragraphe (« I. Overview
+    1 ») ; le corps **reprend ensuite la 1re entrée** comme vrai sous-titre
+    (« I. Overview », sans numéro) : la table finit juste avant cette reprise.
+    Autrefois tout le bloc était écarté, et le 1er sous-titre de l'opinion avec
+    lui (« I. Overview » / « I. Survol » du ¶93 du 20701). Reprise introuvable →
+    aucun sous-titre (comportement antérieur ; le vérificateur le signalera)."""
+    toc = next((i for i, (t, _w) in enumerate(block) if _PRINTED_TOC.search(t)), None)
+    if toc is None:
+        return block
+    first = next(
+        (i for i in range(toc + 1, len(block)) if _TOC_PAGE_NO.search(block[i][0])), None
+    )
+    if first is None:
+        return []
+    entry = _norm(_TOC_PAGE_NO.sub("", block[first][0]))
+    for i in range(first + 1, len(block)):
+        t = block[i][0]
+        if not _TOC_PAGE_NO.search(t) and _norm(t) == entry:
+            return block[i:]
+    return []
+
+
 def _split_into_headings(block: List[tuple]) -> List[str]:
     """Regroupe un bloc-titre en sous-titres.
 
@@ -721,9 +809,10 @@ def _split_into_headings(block: List[tuple]) -> List[str]:
     nouveau titre non numéroté. Cela distingue « a) Souveraineté… / parlementaire »
     (débordement) de « A. … Privilege / Definition » (deux titres)."""
     block = _strip_lead_in(block)
-    # Table des matières imprimée de l'opinion → on n'en tire aucun sous-titre.
-    if any(_PRINTED_TOC.search(text) for text, _w in block):
-        return []
+    # Table des matières imprimée de l'opinion → on n'en tire aucun sous-titre,
+    # mais les vrais sous-titres qui la suivent (« I. Overview » avant [1]) sont
+    # gardés : voir `_skip_printed_toc`.
+    block = _skip_printed_toc(block)
 
     headings: List[str] = []
     prev_full = False
@@ -838,49 +927,6 @@ def _lines_to_blocks(lines: List[tuple], baseline: float) -> List[TextBlock]:
     return blocks
 
 
-def _strip_tail_blocks(blocks: List[TextBlock]) -> List[TextBlock]:
-    """Tronque les blocs du dernier paragraphe au dispositif/liste des procureurs.
-
-    Le dispositif (« Pourvoi accueilli ») et la liste des procureurs sont en
-    retrait dans le PDF (donc capturés comme blocs) : on les retire en coupant à
-    l'indice calculé par `_tail_cut_index` sur le texte à plat des blocs."""
-    flat = "".join(_runs_text(b.runs) for b in blocks)
-    cut = _tail_cut_index(flat)
-    if cut >= len(flat):
-        return blocks
-    out: List[TextBlock] = []
-    total = 0
-    for b in blocks:
-        btext = _runs_text(b.runs)
-        if total + len(btext) <= cut:
-            out.append(b)
-            total += len(btext)
-        else:
-            kept = _strip_tail_runs_to(b.runs, cut - total)
-            if kept:
-                out.append(TextBlock(runs=kept, indent=b.indent))
-            break
-    return out
-
-
-def _strip_tail_runs_to(runs: List[TextRun], keep: int) -> List[TextRun]:
-    """Tronque une liste de runs aux `keep` premiers caractères (bords nettoyés)."""
-    out: List[TextRun] = []
-    total = 0
-    for r in runs:
-        if total + len(r.text) <= keep:
-            out.append(r)
-            total += len(r.text)
-        else:
-            head = r.text[: keep - total]
-            if head:
-                out.append(TextRun(head, r.italic, r.bold))
-            break
-    if out:
-        out[-1].text = out[-1].text.rstrip()
-    return [r for r in out if r.text]
-
-
 def _candidate_block(lines: List[tuple]) -> List[tuple]:
     """Bloc-titre **permissif** en fin de segment (avant le marqueur suivant).
 
@@ -918,6 +964,7 @@ def _extract_paragraphs(pages) -> Dict[int, "_ParaData"]:
     for p in pages:
         for row in _lines(p.extract_words(extra_attrs=["fontname"])):
             body_lines.append((row["text"], row["words"]))
+        p.flush_cache()  # mémoire : les caches de pdfplumber pèsent lourd
 
     baseline = _body_baseline(body_lines)
 
@@ -945,10 +992,16 @@ def _extract_paragraphs(pages) -> Dict[int, "_ParaData"]:
     pending_cand = _candidate_block(pre)  # titres candidats (réconciliation)
     result: Dict[int, "_ParaData"] = {}
     for i, seg in enumerate(segments):
-        prose, tail = _block_split(seg["lines"])
+        if i + 1 == len(segments):
+            # Dernier paragraphe : aucun paragraphe ne suit, donc aucun bloc de
+            # sous-titres à détacher (`_block_split` y enverrait des lignes vers
+            # un paragraphe inexistant — perdues). On coupe seulement la queue
+            # du document (dispositif + procureurs), repérée par structure.
+            lines = seg["lines"]
+            prose, tail = lines[: _tail_start(lines, baseline)], []
+        else:
+            prose, tail = _block_split(seg["lines"])
         blocks = _lines_to_blocks(prose, baseline)
-        if i + 1 == len(segments):  # dernier paragraphe → nettoyer la queue
-            blocks = _strip_tail_blocks(blocks)
         result[seg["n"]] = (
             blocks,
             _split_into_headings(pending),
@@ -982,7 +1035,11 @@ def _extract_lead_ins(pages, opinions: List[_Opinion]) -> Dict[int, str]:
     préambule = les lignes au-dessus jusqu'à la dernière ligne finissant par
     « . » (fin de la liste des avocats). Reproduite « préambule\\nauteur ».
     """
-    lines = "\n".join((p.extract_text() or "") for p in pages).split("\n")
+    texts = []
+    for p in pages:
+        texts.append(p.extract_text() or "")
+        p.flush_cache()
+    lines = "\n".join(texts).split("\n")
     result: Dict[int, str] = {}
     for op in opinions:
         idx = next(
@@ -1034,27 +1091,56 @@ def _build_sections(
     opinions: List[_Opinion],
     paras: Dict[int, "_ParaData"],
     lead_ins: Dict[int, str],
+    problems: List[str],
 ) -> List[Section]:
+    """Répartit les paragraphes dans les sections annoncées par la couverture.
+
+    **Aucun paragraphe n'est jamais écarté** : un paragraphe hors de toute plage
+    annoncée (liste des motifs mal lue, comme l'ancien bogue du 21150 où la
+    dissidence ¶144–297 disparaissait) est placé dans une **section de repli**
+    (`SectionType.OTHER`, sans auteur ni plage) — une par suite continue de
+    numéros — et signalé dans `problems`. Les sections sont ordonnées par numéro."""
     if not opinions:
         # Repli : une seule section majoritaire regroupant tous les paragraphes.
         all_paras = [_make_paragraph(n, paras[n]) for n in sorted(paras)]
         return [Section(type=SectionType.MAJORITY, author="", paragraphs=all_paras)]
 
     sections: List[Section] = []
+    placed: set = set()
     for op in opinions:
-        sec_paras = [
-            _make_paragraph(n, paras[n])
-            for n in range(op.start, op.end + 1)
-            if n in paras
-        ]
+        nums = [n for n in range(op.start, op.end + 1) if n in paras and n not in placed]
+        placed.update(nums)
         sections.append(
             Section(
                 type=op.type,
                 author=op.author,
-                paragraphs=sec_paras,
+                paragraphs=[_make_paragraph(n, paras[n]) for n in nums],
                 lead_in=lead_ins.get(op.start, ""),
+                start=op.start,
+                end=op.end,
             )
         )
+
+    orphans = [n for n in sorted(paras) if n not in placed]
+    runs: List[List[int]] = []
+    for n in orphans:
+        if runs and n == runs[-1][-1] + 1:
+            runs[-1].append(n)
+        else:
+            runs.append([n])
+    for run in runs:
+        problems.append(
+            f"Paragraphs {run[0]}–{run[-1]} are outside every range in the list of "
+            "reasons; kept in a section of their own."
+        )
+        sections.append(
+            Section(
+                type=SectionType.OTHER,
+                author="",
+                paragraphs=[_make_paragraph(n, paras[n]) for n in run],
+            )
+        )
+    sections.sort(key=lambda s: s.paragraphs[0].number if s.paragraphs else (s.start or 0))
     return sections
 
 
@@ -1081,10 +1167,12 @@ def parse_pdf(pdf_bytes: bytes) -> Decision:
         paras = _extract_paragraphs(pages)
         lead_ins = _extract_lead_ins(pages, opinions)
 
+    problems: List[str] = []
+    sections = _build_sections(opinions, paras, lead_ins, problems)
     return Decision(
         title=title,
         neutral_citation=citation,
-        sections=_build_sections(opinions, paras, lead_ins),
+        sections=sections,
         hearing_date=hearing_date,
         decision_date=decision_date,
         appeal_from=appeal_from,
@@ -1093,4 +1181,5 @@ def parse_pdf(pdf_bytes: bytes) -> Decision:
         parties=parties,
         coram=coram,
         docket=docket,
+        problems=problems,
     )
