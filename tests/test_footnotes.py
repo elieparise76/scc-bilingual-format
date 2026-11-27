@@ -104,19 +104,61 @@ def test_notes_are_real_footnotes_with_original_numbers(tmp_path):
         notes = z.read("word/footnotes.xml").decode()
         rels = z.read("word/_rels/footnotes.xml.rels").decode()
         ctypes = z.read("[Content_Types].xml").decode()
-    # Deux notes (une par langue), chacune appelée par sa marque d'origine « 12 ».
-    assert doc.count("<w:footnoteReference") == 2
-    assert doc.count('w:customMarkFollows="1"') == 2
+    # Une seule note OOXML pour la note 12 des deux langues (côte à côte), appelée
+    # depuis la colonne de gauche ; à droite, « 12 » en simple exposant.
+    assert doc.count("<w:footnoteReference") == 1
+    assert doc.count('w:customMarkFollows="1"') == 1
+    assert doc.count('<w:vertAlign w:val="superscript"/>') == 2
     # Marque écrite chiffre par chiffre (LibreOffice la doublerait sinon : « 1212 »).
-    assert doc.count("<w:t>1</w:t><w:t>2</w:t>") == 2
-    # Le texte des notes n'est plus dans les cellules, mais dans footnotes.xml.
-    assert "R. v. Jordan" not in doc and "R. v. Jordan" in notes and "R. c. Jordan" in notes
-    assert notes.count("<w:footnoteRef/>") == 2
+    assert doc.count("<w:t>1</w:t><w:t>2</w:t>") == 1
+    # Le texte des notes n'est plus dans les cellules, mais dans footnotes.xml,
+    # dans un tableau à deux cellules : anglais à gauche, français à droite.
+    assert "R. v. Jordan" not in doc and "R. c. Jordan" not in doc
+    assert notes.count("<w:footnoteRef/>") == 1
+    assert notes.count("<w:tc>") == 2
+    assert notes.index("R. v. Jordan") < notes.index("R. c. Jordan")
+    # Pièges LibreOffice : paragraphes de 1 pt en « au moins », jamais « exact ».
+    assert 'w:lineRule="exact"' not in notes and notes.count('w:lineRule="atLeast"') == 2
     # Italique et lien CanLII conservés dans la note (relation sur la partie des notes).
     assert "<w:i/>" in notes and "<w:hyperlink" in notes
     assert "canlii.org/en/ca/scc/doc/2016/2016scc27" in rels
     assert "canlii.org/fr/ca/csc/doc/2016/2016csc27" in rels
     assert "footnotes+xml" in ctypes
+
+
+def test_note_in_one_language_only(tmp_path):
+    # Note 5 seulement en français : appelée depuis la colonne de droite, cellule
+    # de gauche vide ; la note 4 des deux langues est appelée depuis l'appel le
+    # plus haut (le moins de texte avant lui : ici l'anglais).
+    en = _para(1, ["Text", "^4", " in English."], [("4", [TextRun("Four.")])], "en")
+    fr = _para(1, ["Texte", "^4", " français", "^5", "."],
+               [("4", [TextRun("Quatre.")]), ("5", [TextRun("Cinq.")])], "fr")
+    path, decs = _doc(tmp_path, en, fr)
+    with zipfile.ZipFile(path) as z:
+        doc = z.read("word/document.xml").decode()
+        notes = z.read("word/footnotes.xml").decode()
+    assert doc.count("<w:footnoteReference") == 2
+    cells = doc.split("<w:tc>")
+    left = next(c for c in cells if "in English" in c)
+    right = next(c for c in cells if "français" in c)
+    assert left.count("<w:footnoteReference") == 1 and right.count("<w:footnoteReference") == 1
+    assert "Cinq." in notes
+    assert check_docx(path, decs) == ([], [])
+
+
+def test_note_referenced_from_the_higher_call(tmp_path):
+    # Appel français plus haut (moins de texte avant lui) : la note y est appelée,
+    # l'appel anglais n'est qu'un exposant.
+    en = _para(1, ["A rather long English sentence before the call", "^7", "."],
+               [("7", [TextRun("Seven.")])], "en")
+    fr = _para(1, ["Bref", "^7", " puis la suite."], [("7", [TextRun("Sept.")])], "fr")
+    path, decs = _doc(tmp_path, en, fr)
+    with zipfile.ZipFile(path) as z:
+        doc = z.read("word/document.xml").decode()
+    cells = doc.split("<w:tc>")
+    right = next(c for c in cells if "Bref" in c)
+    assert right.count("<w:footnoteReference") == 1 and doc.count("<w:footnoteReference") == 1
+    assert check_docx(path, decs) == ([], [])
 
 
 def test_note_without_call_in_paragraph_stays_as_block(tmp_path):
@@ -179,6 +221,11 @@ def test_libreoffice_prints_note_at_page_bottom(tmp_path):
     body = max(w["bottom"] for w in words if w["text"] in ("applies.", "s’applique."))
     note = min(w["top"] for w in words if w["text"].startswith("Jordan"))
     assert note > body + 300  # bas de page, loin sous le corps
-    # Chaque note dans la colonne de sa langue.
-    xs = {w["text"]: w["x0"] for w in words if w["text"] in ("See", "Voir")}
-    assert xs["See"] < page.width / 2 < xs["Voir"]
+    # Côte à côte : chaque note dans la colonne de sa langue, sur la même ligne.
+    pos = {w["text"]: w for w in words if w["text"] in ("See", "Voir")}
+    assert pos["See"]["x0"] < page.width / 2 < pos["Voir"]["x0"]
+    assert abs(pos["See"]["top"] - pos["Voir"]["top"]) < 1
+    # Aucune ligne vide au-dessus : la note suit le filet de séparation.
+    sep = max(l["top"] for l in page.lines + page.rects
+              if l["top"] < pos["See"]["top"] and l["x1"] - l["x0"] < page.width / 2)
+    assert pos["See"]["top"] - sep < 15

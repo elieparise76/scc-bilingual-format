@@ -708,11 +708,70 @@ def _split_note(block: TextBlock) -> Optional[Tuple[str, List[TextRun]]]:
     return m.group(1), ([rest] if rest.text else []) + list(block.runs[1:])
 
 
-def _emit_with_calls(para, runs, size, notes: dict, footnotes, col: int, placed: list) -> None:
-    """Écrit les runs ; chaque appel (run en exposant) dont la note est dans
-    `notes` devient une vraie note de bas de page (retirée de `notes`, ajoutée à
-    `placed`). Un
-    exposant sans note reste un exposant."""
+def _text_blocks(paragraph: Paragraph) -> List[TextBlock]:
+    blocks = paragraph.blocks or [TextBlock(runs=paragraph.runs, indent=0)]
+    return [b for b in blocks if b.kind != "footnote"]
+
+
+def _matched_notes(paragraph: Optional[Paragraph]) -> dict:
+    """Notes du ¶ qui ont leur appel dans son texte : {numéro: (bloc, runs,
+    position)} — `position` = nombre de caractères du ¶ avant l'appel.
+
+    Un bloc « footnote » dont le numéro n'est appelé nulle part dans le ¶ (repli
+    du Parser : note rattachée au ¶ où elle est imprimée) n'en fait pas partie :
+    il reste un bloc en retrait dans la cellule — rien ne se perd."""
+    if paragraph is None:
+        return {}
+    calls: dict = {}
+    pos = 0
+    for b in _text_blocks(paragraph):
+        for r in b.runs:
+            if r.superscript:
+                calls.setdefault(r.text.strip(), pos)
+            pos += len(r.text)
+    notes: dict = {}
+    for b in paragraph.blocks:
+        if b.kind == "footnote":
+            split = _split_note(b)
+            if split and split[0] in calls and split[0] not in notes:
+                notes[split[0]] = (b, split[1], calls[split[0]])
+    return notes
+
+
+def _row_notes(left: Optional[Paragraph], right: Optional[Paragraph], footnotes):
+    """Notes d'une ligne du tableau, **côte à côte** : une note OOXML par numéro
+    (note de gauche | note de droite). Renvoie, par colonne, {numéro: id de note
+    ou None}, et les blocs placés.
+
+    L'id va à la colonne dont l'appel est le **plus haut** (moins de texte avant
+    lui : même largeur, même corps) ; l'autre colonne reçoit None (simple
+    exposant). LibreOffice ne descend jamais une ligne de cellule pour faire
+    place à sa note : une note qui ne tient plus sous son appel passe page
+    suivante. Appeler depuis le plus haut des deux appels lui laisse le plus de
+    place. Mesuré sur 2026 CSC 41 (82 appels) : 77 notes sur la page de l'appel,
+    5 sur la page voisine (2 après, 3 avant, quand un saut de page sépare les
+    deux appels) ; depuis l'appel le plus bas : 67 et 15.
+    """
+    lnotes, rnotes = _matched_notes(left), _matched_notes(right)
+    refs: Tuple[dict, dict] = ({}, {})
+    if footnotes is None:
+        return refs, set()
+    placed = {id(n[0]) for n in (*lnotes.values(), *rnotes.values())}
+    for mark in sorted(set(lnotes) | set(rnotes), key=int):
+        l, r = lnotes.get(mark), rnotes.get(mark)
+        fid = footnotes.add_pair(mark, l[1] if l else None, r[1] if r else None)
+        owner = 0 if l and (r is None or l[2] <= r[2]) else 1
+        refs[owner][mark] = fid
+        if l and r:
+            refs[1 - owner][mark] = None
+    return refs, placed
+
+
+def _emit_with_calls(para, runs, size, refs: dict) -> None:
+    """Écrit les runs ; chaque appel (run en exposant) dont le numéro est dans
+    `refs` devient l'appel de sa note (`refs[n]` = id) ou son numéro en exposant
+    (`None` : la note est appelée depuis l'autre colonne). Chaque numéro ne sert
+    qu'une fois (retiré de `refs`). Un exposant sans note reste un exposant."""
     pending: List[TextRun] = []
     for r in runs:
         mark = r.text.strip()
@@ -726,13 +785,7 @@ def _emit_with_calls(para, runs, size, notes: dict, footnotes, col: int, placed:
         trail = r.text[len(r.text.rstrip()):]
         if lead:
             _emit_runs(para, [TextRun(lead, r.italic, r.bold)], size)
-        if footnotes is not None and mark in notes:
-            block, note_runs = notes.pop(mark)
-            placed.append((block, note_runs))
-            fid = footnotes.add(mark, note_runs, col)
-            Footnotes.reference(para, fid, mark, size)
-        else:
-            Footnotes.reference(para, None, mark, size)  # simple exposant
+        Footnotes.reference(para, refs.pop(mark, None), mark, size)
         if trail:
             pending.append(TextRun(trail, r.italic, r.bold))
     if pending:
@@ -740,7 +793,8 @@ def _emit_with_calls(para, runs, size, notes: dict, footnotes, col: int, placed:
 
 
 def _write_cell(
-    cell, paragraph: Optional[Paragraph], number: int, col: int, footnotes=None
+    cell, paragraph: Optional[Paragraph], number: int, col: int,
+    refs: Optional[dict] = None, placed: frozenset = frozenset(),
 ) -> None:
     cell.width = _COL_W
     _set_cell_margins(cell, *_col_margins(col))
@@ -753,20 +807,10 @@ def _write_cell(
         return
 
     # Blocs = prose + retraits (citations/listes). Repli : un bloc plat (corps).
-    blocks = paragraph.blocks or [TextBlock(runs=paragraph.runs, indent=0)]
-    # Notes de bas de page du ¶, par numéro d'origine : chacune devient une vraie
-    # note à l'endroit de son appel. Une note dont l'appel n'est pas dans le ¶
-    # (repli du Parser) reste un bloc en retrait à la fin : rien ne se perd.
-    notes: dict = {}
-    unused = []  # blocs de note non encore placés (identité), dans l'ordre
-    for b in blocks:
-        if b.kind == "footnote":
-            unused.append(b)
-            split = _split_note(b)
-            if split and split[0] not in notes:
-                notes[split[0]] = (b, split[1])
-    text_blocks = [b for b in blocks if b.kind != "footnote"]
-    placed_notes: list = []
+    # Les notes de bas de page appelées dans le ¶ sont de vraies notes (`refs`,
+    # voir `_row_notes`) ; les autres restent des blocs en retrait à la fin.
+    refs = dict(refs or {})
+    text_blocks = _text_blocks(paragraph)
     for i, block in enumerate(text_blocks):
         para = p if i == 0 else cell.add_paragraph()
         _style_indent(para, block.indent)
@@ -774,15 +818,13 @@ def _write_cell(
             para.add_run(f"[{number}] ").bold = True  # marqueur sur le 1er bloc
         size = _INDENT_FONT if block.indent >= 1 else None
         if block.runs:
-            _emit_with_calls(para, block.runs, size, notes, footnotes, col, placed_notes)
+            _emit_with_calls(para, block.runs, size, refs)
         else:
             run = para.add_run(paragraph.text)
             if size is not None:
                 run.font.size = size
-    # Notes restées sans appel dans le ¶ : bloc en retrait, comme avant.
-    placed = {id(b) for b, _r in placed_notes}
-    for b in unused:
-        if id(b) in placed:
+    for b in paragraph.blocks:
+        if b.kind != "footnote" or id(b) in placed:
             continue
         para = cell.add_paragraph() if text_blocks else p
         _style_indent(para, b.indent)
@@ -826,8 +868,9 @@ def _add_opinion_table(
         row = table.add_row()
         left_para = pair.fr if lang_left == "fr" else pair.en
         right_para = pair.en if lang_left == "fr" else pair.fr
-        _write_cell(row.cells[0], left_para, pair.number, 0, footnotes)
-        _write_cell(row.cells[1], right_para, pair.number, 1, footnotes)
+        (lrefs, rrefs), placed = _row_notes(left_para, right_para, footnotes)
+        _write_cell(row.cells[0], left_para, pair.number, 0, lrefs, placed)
+        _write_cell(row.cells[1], right_para, pair.number, 1, rrefs, placed)
 
 
 # --------------------------------------------------------------------------- #

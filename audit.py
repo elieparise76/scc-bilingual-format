@@ -514,27 +514,42 @@ def _xml_words(el) -> List[str]:
 
 
 def _docx_cells(docx_path: str) -> List[Tuple[List[str], List[List[str]]]]:
-    """Pour chaque cellule de tableau : (mots du texte, liens compris ; mots de
-    chaque note de bas de page appelée dans la cellule, dans l'ordre des appels).
+    """Pour chaque cellule de tableau du corps : (mots du texte, liens compris ;
+    mots de chacune de ses notes de bas de page).
 
-    Une note est relue dans `word/footnotes.xml` : son numéro (le texte de la
-    marque qui suit `w:footnoteReference`) puis son texte — la forme du bloc
-    « footnote » du Parser (« 1 Bill 21 has been… »)."""
+    Les notes sont relues dans `word/footnotes.xml`. Une note appelée depuis une
+    ligne du tableau est un tableau à deux cellules (note de la colonne de gauche
+    | note de celle de droite, voir `footnotes`) : sa cellule i revient à la
+    cellule i de la ligne, quelle que soit la colonne qui porte l'appel. Une note
+    sans tableau revient à la cellule qui l'appelle. Chaque cellule de note
+    commence par son numéro, comme le bloc « footnote » du Parser."""
     from lxml import etree
 
     with zipfile.ZipFile(docx_path) as z:
         root = etree.fromstring(z.read("word/document.xml"))
-        notes: Dict[str, List[str]] = {}
+        notes: Dict[str, object] = {}
         if "word/footnotes.xml" in z.namelist():
             for fn in etree.fromstring(z.read("word/footnotes.xml")).iter(_W + "footnote"):
-                notes[fn.get(_W + "id")] = _xml_words(fn)
+                notes[fn.get(_W + "id")] = fn
     cells = []
-    for tc in root.iter(_W + "tc"):
-        cell_notes = []
-        for ref in tc.iter(_W + "footnoteReference"):
-            mark = "".join(t.text or "" for t in ref.getparent().iter(_W + "t"))
-            cell_notes.append(words(mark) + notes.get(ref.get(_W + "id"), []))
-        cells.append((_xml_words(tc), cell_notes))
+    for tr in root.iter(_W + "tr"):
+        tcs = tr.findall(_W + "tc")
+        row_notes: List[List[List[str]]] = [[] for _ in tcs]
+        for i, tc in enumerate(tcs):
+            for ref in tc.iter(_W + "footnoteReference"):
+                fn = notes.get(ref.get(_W + "id"))
+                if fn is None:
+                    continue
+                note_cells = list(fn.iter(_W + "tc"))
+                if len(note_cells) == len(tcs):
+                    for j, ntc in enumerate(note_cells):
+                        w = _xml_words(ntc)
+                        if w:
+                            row_notes[j].append(w)
+                else:
+                    mark = "".join(t.text or "" for t in ref.getparent().iter(_W + "t"))
+                    row_notes[i].append(words(mark) + _xml_words(fn))
+        cells.extend((_xml_words(tc), row_notes[i]) for i, tc in enumerate(tcs))
     return cells
 
 
