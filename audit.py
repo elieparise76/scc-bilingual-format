@@ -506,40 +506,70 @@ def check_pair(dec_en: Decision, dec_fr: Decision) -> List[str]:
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
-def _docx_cells(docx_path: str) -> List[List[str]]:
-    """Mots de chaque cellule de tableau du document (liens compris)."""
+def _xml_words(el) -> List[str]:
+    parts = []
+    for x in el.iter(_W + "t", _W + "tab", _W + "br", _W + "p"):
+        parts.append(x.text or "" if x.tag == _W + "t" else " ")
+    return words("".join(parts))
+
+
+def _docx_cells(docx_path: str) -> List[Tuple[List[str], List[List[str]]]]:
+    """Pour chaque cellule de tableau : (mots du texte, liens compris ; mots de
+    chaque note de bas de page appelée dans la cellule, dans l'ordre des appels).
+
+    Une note est relue dans `word/footnotes.xml` : son numéro (le texte de la
+    marque qui suit `w:footnoteReference`) puis son texte — la forme du bloc
+    « footnote » du Parser (« 1 Bill 21 has been… »)."""
     from lxml import etree
 
     with zipfile.ZipFile(docx_path) as z:
         root = etree.fromstring(z.read("word/document.xml"))
+        notes: Dict[str, List[str]] = {}
+        if "word/footnotes.xml" in z.namelist():
+            for fn in etree.fromstring(z.read("word/footnotes.xml")).iter(_W + "footnote"):
+                notes[fn.get(_W + "id")] = _xml_words(fn)
     cells = []
     for tc in root.iter(_W + "tc"):
-        parts = []
-        for el in tc.iter(_W + "t", _W + "tab", _W + "br", _W + "p"):
-            parts.append(el.text or "" if el.tag == _W + "t" else " ")
-        cells.append(words("".join(parts)))
+        cell_notes = []
+        for ref in tc.iter(_W + "footnoteReference"):
+            mark = "".join(t.text or "" for t in ref.getparent().iter(_W + "t"))
+            cell_notes.append(words(mark) + notes.get(ref.get(_W + "id"), []))
+        cells.append((_xml_words(tc), cell_notes))
     return cells
 
 
 def check_docx(docx_path: str, decisions: Dict[str, Decision]) -> Tuple[List[Missing], List[str]]:
-    """Chaque ¶ (et ses sous-titres) de chaque langue se retrouve dans le .docx."""
+    """Chaque ¶ (et ses sous-titres) de chaque langue se retrouve dans le .docx.
+
+    Le texte du ¶ (sans ses notes) doit ouvrir sa cellule mot pour mot. Ses notes
+    de bas de page doivent se retrouver, toutes et entières, dans les vraies notes
+    appelées depuis la cellule ou, pour une note sans appel dans le ¶, à la suite
+    du texte de la cellule."""
     cells = _docx_cells(docx_path)
-    by_num: Dict[int, List[List[str]]] = {}
+    by_num: Dict[int, List[Tuple[List[str], List[List[str]]]]] = {}
     for c in cells:
-        if len(c) >= 1 and c[0].isdigit():
-            by_num.setdefault(int(c[0]), []).append(c)
-    cell_set = {tuple(c) for c in cells}
+        if len(c[0]) >= 1 and c[0][0].isdigit():
+            by_num.setdefault(int(c[0][0]), []).append(c)
+    cell_set = {tuple(c[0]) for c in cells}
     missing: List[Missing] = []
     probs: List[str] = []
     for lang, dec in decisions.items():
         for p in dec.paragraphs:
-            expected = [str(p.number)] + _para_words(p)
+            expected = [str(p.number)] + _para_words(p, notes=False)
+            exp_notes = _note_words(p)
             found = by_num.get(p.number, [])
-            if expected in found:
-                pass
+            exact = [c for c in found if c[0][: len(expected)] == expected]
+            if exact:
+                body, refs = exact[0]
+                got_notes = body[len(expected):] + [w for n in refs for w in n]
+                lost = list((Counter(exp_notes) - Counter(got_notes)).elements())
+                if lost:
+                    missing.append(Missing(lang, p.number, len(lost), "(docx footnote) " + " ".join(lost[:_EXCERPT_WORDS])))
+                elif Counter(got_notes) != Counter(exp_notes):
+                    probs.append(f"{lang}: ¶{p.number} in the .docx differs from the parsed text.")
             else:
                 best = max(
-                    found,
+                    (c[0] for c in found),
                     key=lambda c: difflib.SequenceMatcher(None, expected, c, autojunk=False).ratio(),
                     default=[],
                 )

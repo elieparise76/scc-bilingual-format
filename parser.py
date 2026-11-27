@@ -527,6 +527,8 @@ def _line_runs(words: List[dict]) -> List[TextRun]:
             runs[-1].text = runs[-1].text.rstrip()
             runs.append(TextRun(w["text"] + " ", italic, bold, superscript=True))
             continue
+        if w.get("glue") and runs:
+            runs[-1].text = runs[-1].text.rstrip()  # « »)¹, » : pas d'espace avant
         token = w["text"] + " "
         if runs and runs[-1].italic == italic and runs[-1].bold == bold and not runs[-1].superscript:
             runs[-1].text += token
@@ -1254,19 +1256,43 @@ def _sized_words(page) -> List[dict]:
     out: List[dict] = []
     for w in page.extract_words(extra_attrs=["fontname"], return_chars=True):
         chars = w.pop("chars")
-        k = len(chars)
-        while k > 0 and chars[k - 1]["text"].isdigit() and chars[k - 1]["size"] < _CALL_MAX_SIZE:
-            k -= 1
-        if 0 < k < len(chars) and max(c["size"] for c in chars[:k]) >= _NOTE_MAX_SIZE:
-            head, call = chars[:k], chars[k:]
-            out.append(dict(w, text="".join(c["text"] for c in head), x1=head[-1]["x1"],
-                            size=max(c["size"] for c in head)))
-            out.append(dict(w, text="".join(c["text"] for c in call), x0=call[0]["x0"],
-                            size=max(c["size"] for c in call)))
+        call = _call_span(chars)
+        if call is None:
+            w["size"] = max((c["size"] for c in chars), default=12.0)
+            out.append(w)
             continue
-        w["size"] = max((c["size"] for c in chars), default=12.0)
-        out.append(w)
+        i, j = call
+        for k, (a, b) in enumerate(((0, i), (i, j), (j, len(chars)))):
+            if a == b:
+                continue
+            seg = chars[a:b]
+            piece = dict(w, text="".join(c["text"] for c in seg), x0=seg[0]["x0"],
+                         x1=seg[-1]["x1"], size=max(c["size"] for c in seg))
+            if k == 2:
+                piece["glue"] = True  # « »)1, » : la ponctuation suit l'appel sans espace
+            out.append(piece)
     return out
+
+
+def _call_span(chars: List[dict]) -> Optional[Tuple[int, int]]:
+    """(début, fin) de l'appel de note collé à un mot, ou None.
+
+    L'appel = la dernière suite de chiffres en petit corps (< `_CALL_MAX_SIZE`)
+    précédée de caractères du corps (≥ `_NOTE_MAX_SIZE`). L'anglais le met en fin
+    de mot (« century.2 ») ; le français **avant** la ponctuation (« »)1, »,
+    « Loi 212. ») : on ne garde après l'appel que de la ponctuation."""
+    for j in range(len(chars), 0, -1):
+        tail = chars[j:]
+        if any(c["text"].isalnum() for c in tail):
+            return None  # du texte après : pas un appel (exposant d'unité, etc.)
+        if chars[j - 1]["text"].isdigit() and chars[j - 1]["size"] < _CALL_MAX_SIZE:
+            i = j - 1
+            while i > 0 and chars[i - 1]["text"].isdigit() and chars[i - 1]["size"] < _CALL_MAX_SIZE:
+                i -= 1
+            if i > 0 and max(c["size"] for c in chars[:i]) >= _NOTE_MAX_SIZE:
+                return i, j
+            return None
+    return None
 
 
 def _body_lines(pages) -> List[tuple]:
