@@ -153,6 +153,37 @@ class _Opinion:
 # --------------------------------------------------------------------------- #
 # Utilitaires de mise en page
 # --------------------------------------------------------------------------- #
+# Deux mots de la même ligne séparés de moins de `_GLUE_GAP` pt sont des glyphes
+# **accolés** : pdfplumber les coupe seulement parce que la police change
+# (« *Charter* » italique + « . » romain, « ( » + « *Ford* »). Mesuré sur 21777 et
+# 20546 : ces écarts valent ≤ 0,6 pt, une vraie espace ≥ 1,7 pt (vallée vide entre
+# les deux). Sans cette règle, « *Charter* . », « ( *Ford* » dans le texte rendu.
+_GLUE_GAP = 1.0
+
+
+def _glued(prev: Optional[dict], w: dict) -> bool:
+    """`w` suit `prev` sans espace dans le PDF (même ligne, glyphes accolés)."""
+    if prev is None or any(k not in w or k not in prev for k in ("top", "x0", "x1")):
+        return False
+    return (
+        abs(w["top"] - prev["top"]) <= 3.0
+        and w["x0"] >= prev["x0"]
+        and w["x0"] - prev["x1"] < _GLUE_GAP
+    )
+
+
+def _join_words(ws: List[dict]) -> str:
+    """Texte de mots d'une ligne, une espace seulement là où le PDF en a une."""
+    out = ""
+    prev = None
+    for w in ws:
+        if out and not _glued(prev, w):
+            out += " "
+        out += w["text"]
+        prev = w
+    return out
+
+
 def _lines(words: List[dict], tol: float = 3.0) -> List[dict]:
     """Regroupe les mots en lignes (par coordonnée `top`), triées par x0."""
     rows: List[dict] = []
@@ -163,7 +194,7 @@ def _lines(words: List[dict], tol: float = 3.0) -> List[dict]:
             rows.append({"top": w["top"], "words": [w]})
     for r in rows:
         r["words"].sort(key=lambda w: w["x0"])
-        r["text"] = " ".join(w["text"] for w in r["words"])
+        r["text"] = _join_words(r["words"])
     return rows
 
 
@@ -173,7 +204,7 @@ def _col_text(row: dict, split: float, side: str) -> str:
         ws = [w for w in row["words"] if w["x0"] < split]
     else:
         ws = [w for w in row["words"] if w["x0"] >= split]
-    return " ".join(w["text"] for w in ws)
+    return _join_words(ws)
 
 
 # --------------------------------------------------------------------------- #
@@ -274,24 +305,24 @@ def _extract_appeal_and_catchwords(pages) -> tuple[str, str]:
         return "", ""
 
     i = max(0, anchor - 1)  # inclure « ON » / « EN »
-    appeal: List[str] = []
+    appeal: List[dict] = []
     while i < len(words) and not _is_italic(words[i]):
-        appeal.append(words[i]["text"])
+        appeal.append(words[i])
         i += 1
 
-    catch: List[str] = []
+    catch: List[dict] = []
     while i < len(words):
         w = words[i]
         if _is_italic(w):
-            catch.append(w["text"])
+            catch.append(w)
         elif re.search(r"[A-Za-zÀ-ÿ]{2,}", w["text"]):
             break  # 1er mot de prose (romain) → fin des mots-clés
         else:
-            catch.append(w["text"])  # ponctuation entre fragments italiques
+            catch.append(w)  # ponctuation entre fragments italiques
         i += 1
 
-    appeal_from = re.sub(r"\s+", " ", " ".join(appeal)).strip()
-    catchwords = re.sub(r"\s+", " ", " ".join(catch)).strip()
+    appeal_from = re.sub(r"\s+", " ", _join_words(appeal)).strip()
+    catchwords = re.sub(r"\s+", " ", _join_words(catch)).strip()
     return appeal_from, catchwords
 
 
@@ -521,8 +552,12 @@ def _line_runs(words: List[dict]) -> List[TextRun]:
     """Fragments stylés d'une ligne ; chaque mot porte une espace finale, sauf un
     appel de note, collé au mot qui le précède (« century.² »)."""
     runs: List[TextRun] = []
+    prev = None
     for w in words:
         italic, bold = _word_style(w)
+        glued, prev = _glued(prev, w), w
+        if glued and runs:
+            runs[-1].text = runs[-1].text.rstrip()  # « *Charter*. » : glyphes accolés
         if _is_call(w) and runs:
             runs[-1].text = runs[-1].text.rstrip()
             runs.append(TextRun(w["text"] + " ", italic, bold, superscript=True))

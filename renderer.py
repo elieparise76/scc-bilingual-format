@@ -923,5 +923,40 @@ def render_docx(
         _add_ref_markers(doc, section)
         _add_opinion_table(doc, section, lang_left, unanimous, footnotes)
 
+    _font_safe(doc)
     doc.save(output_path)
     return output_path
+
+
+# Caractères **absents de la Times New Roman** de macOS (vérifié dans sa table
+# `cmap`) que les PDF officiels emploient : leur Times incorporée les a, pas la
+# nôtre, et LibreOffice n'incorpore aucune police de repli → un carré (.notdef)
+# dans le PDF. On écrit le caractère que la police a, de même rôle :
+# - U+2011 trait d'union insécable (« Bas[U+2011]Canada », « 38[U+2011]39 ») et U+2010 trait
+#   d'union → « - ». Même `<w:noBreakHyphen/>` sort en carré (LibreOffice le
+#   ramène à U+2011). Contrepartie : la coupure de ligne y redevient possible.
+# - U+F0xx = caractère 0xxx de la **police Symbol** (zone privée) : 0xBE (filet
+#   horizontal d'un cadratin, employé comme tiret cadratin : « C-25.01 [U+F0BE] qui
+#   régit », 21777) → « — » ; 0xB7 puce → « • » (listes à puces, 11 décisions) ;
+#   0x5B/0x5D → « [ » « ] » ; 0x2A astérisque → « * » (la Times n'a pas « ∗ ») ;
+#   0x2D moins → « − » (U+2212, que la Times a).
+# - U+204B « ⁋ » (pied-de-mouche inversé, employé pour le paragraphe : « at ⁋4.44 »,
+#   21090, 20554) → « ¶ ».
+_GLYPH_MAP = str.maketrans({
+    "\u2011": "-", "\u2010": "-", "\u204b": "\u00b6",
+    "\uf0be": "\u2014", "\uf0b7": "\u2022", "\uf05b": "[", "\uf05d": "]",
+    "\uf02a": "*", "\uf02d": "\u2212",
+})
+
+
+def _font_safe(doc) -> None:
+    """Remplace, dans tout le paquet (corps, en-têtes, notes), les caractères sans
+    glyphe dans la police (voir `_GLYPH_MAP`). Un seul point : le texte est écrit
+    par python-docx, par `citation_link` et par `footnotes` à la main."""
+    for part in doc.part.package.iter_parts():
+        element = getattr(part, "element", None)
+        if element is None:
+            continue
+        for t in element.iter(qn("w:t")):
+            if t.text:
+                t.text = t.text.translate(_GLYPH_MAP)

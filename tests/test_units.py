@@ -340,3 +340,39 @@ def test_oral_judgment_preamble_is_the_lead_in_not_a_heading():
     paras = P._extract_paragraphs(body)
     assert paras[1][1] == []  # pas de sous-titre
     assert P._extract_lead_ins(body, ops, 72.0)[1] == "The judgment of the Court was delivered orally by"
+
+
+# --- Glyphes accolés au changement de police -------------------------------- #
+def _w(text, x0, x1, italic=False, top=100.0):
+    font = "TimesNewRomanPS-ItalicMT" if italic else "TimesNewRomanPSMT"
+    return {"text": text, "x0": x0, "x1": x1, "top": top, "size": 12.0, "fontname": font}
+
+
+def test_font_change_without_gap_adds_no_space():
+    # pdfplumber coupe « Charter. » en « Charter » (italique) + « . » (romain) : écart
+    # 0,1 pt dans le PDF, donc pas d'espace (21777 : « of the Charter . As »).
+    words = [_w("of", 50, 60), _w("the", 62.4, 78), _w("Charter", 80.4, 120, italic=True),
+             _w(".", 120.1, 123), _w("As", 125.5, 138), _w("(", 140.9, 144),
+             _w("Ford", 144.3, 165, italic=True), _w(",", 165.0, 168), _w("para.", 170.4, 190)]
+    runs = P._normalize_runs(P._line_runs(words))
+    assert "".join(r.text for r in runs) == "of the Charter. As (Ford, para."
+    assert [r.text for r in runs if r.italic] == ["Charter", "Ford"]
+    assert P._join_words(words) == "of the Charter. As (Ford, para."
+
+
+def test_real_space_at_font_change_is_kept():
+    # Vraie espace (≈ 2,4 pt) entre un mot romain et un mot italique : conservée.
+    words = [_w("the", 50, 66), _w("Charter", 68.4, 108, italic=True), _w("is", 110.4, 118)]
+    assert "".join(r.text for r in P._normalize_runs(P._line_runs(words))) == "the Charter is"
+
+
+def test_parsed_samples_have_no_space_before_period_or_comma():
+    # Sur les PDF réels : aucune espace avant « . » ou « , » qui suit un mot
+    # (le français met une espace avant « : ; ! ? » et dans « », jamais avant . ,).
+    import re
+    from pathlib import Path
+    for name in ("20264_en", "20264_fr"):
+        d = P.parse_pdf((Path(__file__).parent.parent / "samples" / f"{name}.pdf").read_bytes())
+        bad = [m.group(0) for s in d.sections for p in s.paragraphs
+               for b in p.blocks for m in re.finditer(r"\w{2,} [.,](?! ?\.)(?!\d)", "".join(r.text for r in b.runs))]
+        assert bad == [], (name, bad[:5])
