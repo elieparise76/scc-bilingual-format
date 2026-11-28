@@ -52,7 +52,7 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Emu, Pt
 from docx.text.paragraph import Paragraph as DocxParagraph
 
-from citation_link import emit_runs
+from citation_link import DEFAULT_LINK_MODE, emit_runs
 
 NOTE_FONT = Pt(9)  # corps 11 pt, retraits 10 pt
 TEXT_STYLE = "FootnoteText"
@@ -172,8 +172,10 @@ class Footnotes:
     """Partie des notes d'un document ; `add_pair` crée une note (côte à côte),
     `reference` pose un appel dans un paragraphe du corps."""
 
-    def __init__(self, doc, column_width: Emu, gap: Emu, content_width: Emu):
+    def __init__(self, doc, column_width: Emu, gap: Emu, content_width: Emu,
+                 links: str = DEFAULT_LINK_MODE):
         self._doc = doc
+        self._links = links  # familles liées dans le texte des notes (`citation_link`)
         self._part = XmlPart(PackURI("/word/footnotes.xml"), CT.WML_FOOTNOTES,
                              parse_xml(_EMPTY), doc.part.package)
         doc.part.relate_to(self._part, RT.FOOTNOTES)
@@ -199,7 +201,7 @@ class Footnotes:
         para = DocxParagraph(tc.find(qn("w:p")), self._part)
         para._p.append(_mark_run(mark, None, NOTE_FONT))
         para.add_run(" ").font.size = NOTE_FONT
-        emit_runs(para, runs, NOTE_FONT)
+        emit_runs(para, runs, NOTE_FONT, self._links)
 
     def add_pair(self, mark: str, left, right) -> int:
         """Crée la note n° `mark` : `left` / `right` = texte (runs) de la note de

@@ -27,6 +27,7 @@ from citation import CitationError, resolve_item_id
 from fetcher import fetch_pdfs, fetch_pdfs_from_files
 from models import AlignedSection, Decision
 from parser import parse_pdf
+from citation_link import DEFAULT_LINK_MODE, LINK_MODES
 from renderer import DocMetadata, render_docx
 
 # Codes de sortie (contrat avec Docket, voir CLAUDE.md « Rapport et codes de sortie »).
@@ -83,6 +84,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fallback : chemin local du PDF français (court-circuite le fetcher).",
     )
     p.add_argument(
+        "--links",
+        choices=LINK_MODES,
+        default=DEFAULT_LINK_MODE,
+        help=(
+            "Citations transformées en hyperliens : all = références neutres (CanLII) "
+            "et lois (Justice Canada) ; statutes = lois seulement ; none = aucun lien "
+            "(défaut: all). Le texte est identique dans les trois modes."
+        ),
+    )
+    p.add_argument(
         "--report",
         help="Écrit un rapport JSON (toujours, même en cas d'échec) à ce chemin.",
     )
@@ -103,8 +114,9 @@ def tool_commit() -> Optional[str]:
         return None
 
 
-def new_report() -> dict:
-    """Rapport vide au format du contrat Docket (rempli au fil du traitement)."""
+def new_report(links: str = DEFAULT_LINK_MODE) -> dict:
+    """Rapport vide au format du contrat Docket (rempli au fil du traitement) ;
+    `links` = mode de liens employé (option `--links`)."""
     return {
         "tool_commit": tool_commit(),
         "format_ok": False,
@@ -116,6 +128,7 @@ def new_report() -> dict:
         "problems": [],
         "output": None,
         "pages": None,
+        "links": links,
     }
 
 
@@ -151,9 +164,10 @@ def write_docx(
     dec_fr: Decision,
     path: str,
     lang_order: str = "en",
+    links: str = DEFAULT_LINK_MODE,
 ) -> str:
     """Rend le .docx à `path` et renvoie le chemin écrit."""
-    return render_docx(sections, build_metadata(dec_en, dec_fr, lang_order), path)
+    return render_docx(sections, build_metadata(dec_en, dec_fr, lang_order), path, links)
 
 
 def finalize_output(
@@ -219,7 +233,8 @@ def run(args: argparse.Namespace, report: dict) -> int:
 
     with tempfile.TemporaryDirectory(prefix="scc_bilingual_") as tmp:
         docx_path = write_docx(
-            sections, dec_en, dec_fr, os.path.join(tmp, "document.docx"), args.lang_order
+            sections, dec_en, dec_fr, os.path.join(tmp, "document.docx"), args.lang_order,
+            getattr(args, "links", DEFAULT_LINK_MODE),
         )
         # Intégralité : texte officiel ↔ texte gardé ↔ .docx relu.
         result = audit.audit(pdf_en, pdf_fr, dec_en, dec_fr, docx_path)
@@ -258,7 +273,7 @@ def _stop_on_sigterm(signum, frame) -> None:
 def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _stop_on_sigterm)
     args = build_parser().parse_args(argv)
-    report = new_report()
+    report = new_report(args.links)
     try:
         code = run(args, report)
     except Exception as exc:  # noqa: BLE001 — le rapport doit être écrit quoi qu'il arrive

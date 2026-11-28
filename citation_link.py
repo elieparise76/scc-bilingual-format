@@ -116,6 +116,24 @@ _ANNUAL_MIN_YEAR = 2001
 _LINK_COLOR = "0563C1"      # hex RVB du bleu hyperlien Word ; None = couleur du texte
 _LINK_UNDERLINE = True
 
+# --- Familles liées (option `--links` de main.py) ---------------------------- #
+# « all » : références neutres (CanLII) + lois (Justice Canada) — défaut ;
+# « statutes » : lois seulement, références neutres en texte simple ;
+# « none » : aucun lien. Le texte et son découpage en runs sont les mêmes dans
+# les trois modes (voir `emit_runs`) : seul l'habillage du lien change.
+LINK_MODES = ("all", "statutes", "none")
+DEFAULT_LINK_MODE = "all"
+# Familles liées par mode : « neutral » = référence neutre, « statute » = loi.
+_LINKED_KINDS = {"all": {"neutral", "statute"}, "statutes": {"statute"}, "none": set()}
+# Style de caractère **sans aucune mise en forme** posé sur une citation non liée.
+# Pourquoi : LibreOffice fusionne deux runs voisins de même mise en forme en une
+# seule portion de texte et **crène** à travers (« 18 » + « , ») ; un lien, lui,
+# est une portion à part, sans crénage à sa frontière. Sans ce style, la ligne
+# d'une citation non liée raccourcit d'environ 0,1 pt et la justification peut
+# couper autrement (mesuré : 20701, une ligne sur 48 pages). Avec lui, la mise en
+# page est identique au mode « all ». Créé par `renderer.render_docx`.
+PLAIN_CITATION_STYLE = "PlainCitation"
+
 
 def canlii_url(year: str, court: str, num: str) -> str:
     """Construit l'URL CanLII d'une référence neutre (aucun appel réseau)."""
@@ -147,30 +165,31 @@ def annual_url(marker: str, year: str, num: str) -> str | None:
 
 
 def _link_spans(text):
-    """(début, fin, url) de tous les liens du texte, triés, sans chevauchement.
+    """(début, fin, url, famille) de tous les liens du texte, triés, sans chevauchement.
 
     Collecte les trois familles (références neutres → CanLII, lois révisées 1985
     → Justice Canada, lois annuelles S.C./L.C. ≥ 2001 → Justice Canada), trie par
     position et écarte tout chevauchement (garde le premier). Un même run peut
-    contenir plusieurs types.
+    contenir plusieurs types. `famille` = « neutral » (référence neutre) ou
+    « statute » (loi) : `emit_runs` choisit, selon le mode, lesquelles lier.
     """
     spans = []
     for m in _CITE_LINK.finditer(text):
         year, court, num = m.groups()
-        spans.append((m.start(), m.end(), canlii_url(year, court, num)))
+        spans.append((m.start(), m.end(), canlii_url(year, court, num), "neutral"))
     for m in _STATUTE_LINK.finditer(text):
         marker, chapter = m.groups()
-        spans.append((m.start(), m.end(), justice_url(marker, chapter)))
+        spans.append((m.start(), m.end(), justice_url(marker, chapter), "statute"))
     for m in _ANNUAL_LINK.finditer(text):
         marker, year, num = m.groups()
         url = annual_url(marker, year, num)
         if url:  # None si année < 2001 (non couverte) → pas de lien
-            spans.append((m.start(), m.end(), url))
+            spans.append((m.start(), m.end(), url, "statute"))
     spans.sort()
     out, last = [], -1
-    for s, e, url in spans:
+    for s, e, url, kind in spans:
         if s >= last:  # écarte un chevauchement (garde le premier rencontré)
-            out.append((s, e, url))
+            out.append((s, e, url, kind))
             last = e
     return out
 
@@ -213,10 +232,28 @@ def _add_hyperlink(para, url, text, *, italic=False, bold=False, size=None) -> N
     para._p.append(link)
 
 
-def emit_runs(para, runs, size=None) -> None:
+def _plain_run(para, text, r, size, style=None) -> None:
+    """Run normal dans le style du fragment `r` (italique/gras, corps `size`) ;
+    `style` = id d'un style de caractère (voir `PLAIN_CITATION_STYLE`)."""
+    run = para.add_run(text)
+    if style:
+        run._r.get_or_add_rPr().style = style  # `w:rStyle`, 1er enfant de `w:rPr`
+    run.italic, run.bold = r.italic, r.bold
+    if size is not None:
+        run.font.size = size
+
+
+def emit_runs(para, runs, size=None, links: str = DEFAULT_LINK_MODE) -> None:
     """Écrit les fragments stylés dans `para`, en transformant chaque référence
-    neutre CSC en hyperlien CanLII et chaque loi R.S.C./L.R.C. 1985 en hyperlien
-    Justice Canada (le reste en runs normaux), dans l'ordre.
+    neutre CSC en hyperlien CanLII et chaque loi R.S.C./L.R.C. 1985 ou S.C./L.C.
+    en hyperlien Justice Canada (le reste en runs normaux), dans l'ordre.
+
+    `links` (voir `LINK_MODES`) choisit les familles liées : une citation non
+    liée est écrite en run normal dans le style du texte environnant (couleur du
+    texte, sans soulignement, sans `w:hyperlink` ni relation externe), **au même
+    découpage** qu'un lien — texte et runs identiques dans les trois modes. Elle
+    porte le style de caractère vide `PLAIN_CITATION_STYLE`, pour que LibreOffice
+    la mette en page comme un lien (pas de crénage à ses bords).
 
     `size` (un `Pt`, ou None) force le corps des runs (texte en retrait, plus
     petit). Citations et lois tiennent dans un **seul** run roman (le nom de
@@ -224,23 +261,23 @@ def emit_runs(para, runs, size=None) -> None:
     intra-run suffit : on n'essaie pas de recoller une citation coupée entre deux
     runs (cas très rare).
     """
+    if links not in _LINKED_KINDS:
+        raise ValueError(f"unknown links mode {links!r} (expected one of {LINK_MODES})")
+    linked = _LINKED_KINDS[links]
     for r in runs:
         pos = 0
-        for s, e, url in _link_spans(r.text):
+        for s, e, url, kind in _link_spans(r.text):
             before = r.text[pos:s]
             if before:
-                run = para.add_run(before)
-                run.italic, run.bold = r.italic, r.bold
-                if size is not None:
-                    run.font.size = size
-            _add_hyperlink(
-                para, url, r.text[s:e],
-                italic=r.italic, bold=r.bold, size=size,
-            )
+                _plain_run(para, before, r, size)
+            if kind in linked:
+                _add_hyperlink(
+                    para, url, r.text[s:e],
+                    italic=r.italic, bold=r.bold, size=size,
+                )
+            else:
+                _plain_run(para, r.text[s:e], r, size, PLAIN_CITATION_STYLE)
             pos = e
         rest = r.text[pos:]
         if rest or pos == 0:  # le reste, OU le run entier s'il n'a aucun lien
-            run = para.add_run(rest if pos else r.text)
-            run.italic, run.bold = r.italic, r.bold
-            if size is not None:
-                run.font.size = size
+            _plain_run(para, rest if pos else r.text, r, size)

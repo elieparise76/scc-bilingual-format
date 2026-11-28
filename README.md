@@ -76,7 +76,15 @@ python main.py 20264           # equivalent — item ID from the decision URL
 python main.py "2024 SCC 5" --lang-order fr               # French on the left (default: en)
 python main.py "2024 SCC 5" --output path/to/output.docx
 python main.py 20264 --pdf-en en.pdf --pdf-fr fr.pdf      # provide the PDFs locally
+python main.py 20264 --links statutes                      # which citations become links
+python main.py 20264 --report report.json                  # JSON report (always written)
 ```
+
+`--links` chooses which citations become hyperlinks: `all` (default — CanLII links on
+neutral citations and Justice Canada links on statutes), `statutes` (statutes only;
+neutral citations stay plain text) or `none` (no links). An unlinked citation is plain
+text in the surrounding style. The text and the page layout are identical in all three
+modes. The JSON report records the mode used in its `links` field.
 
 Both `SCC` (English) and `CSC` (French) citation forms are accepted and resolve to
 the same document. The item ID is the number in the decision URL on

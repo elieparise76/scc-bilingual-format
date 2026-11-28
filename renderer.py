@@ -41,6 +41,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Emu, Inches, Pt, RGBColor
 
+from citation_link import DEFAULT_LINK_MODE, PLAIN_CITATION_STYLE
 from citation_link import emit_runs as _emit_citation_runs
 from footnotes import Footnotes
 from models import AlignedSection, Paragraph, SectionType, TextBlock, TextRun
@@ -338,6 +339,14 @@ def _create_ref_styles(doc: Document) -> None:
         pf.line_spacing = Pt(1)  # hauteur de ligne minimale
         pf.space_before = Pt(0)
         pf.space_after = Pt(0)
+
+
+def _create_plain_citation_style(doc: Document) -> None:
+    """Style de caractère vide des citations non liées (`--links statutes/none`) :
+    aucune mise en forme, il ne sert qu'à garder la citation en portion distincte
+    pour LibreOffice, comme un lien (voir `citation_link.PLAIN_CITATION_STYLE`)."""
+    if PLAIN_CITATION_STYLE not in doc.styles:
+        doc.styles.add_style(PLAIN_CITATION_STYLE, WD_STYLE_TYPE.CHARACTER)
 
 
 # --------------------------------------------------------------------------- #
@@ -670,15 +679,16 @@ def _add_banner_row(
         p.add_run(text).bold = True  # « \n » → saut de ligne (préambule / auteur)
 
 
-def _emit_runs(para, runs, size=None) -> None:
+def _emit_runs(para, runs, size=None, links: str = DEFAULT_LINK_MODE) -> None:
     """Écrit les fragments stylés (italique/gras) dans un paragraphe ; `size`
     force le corps (texte en retrait, plus petit).
 
     Seul point d'écriture des runs du corps (prose et blocs en retrait) : on y
     transforme chaque référence neutre CSC (« AAAA SCC/CSC N ») en hyperlien
-    CanLII, sans toucher au reste du texte ni à sa mise en forme. Voir
+    CanLII (et chaque loi en hyperlien Justice Canada), sans toucher au reste du
+    texte ni à sa mise en forme ; `links` choisit les familles liées. Voir
     `citation_link`."""
-    _emit_citation_runs(para, runs, size)
+    _emit_citation_runs(para, runs, size, links)
 
 
 def _style_indent(para, indent: int) -> None:
@@ -767,7 +777,7 @@ def _row_notes(left: Optional[Paragraph], right: Optional[Paragraph], footnotes)
     return refs, placed
 
 
-def _emit_with_calls(para, runs, size, refs: dict) -> None:
+def _emit_with_calls(para, runs, size, refs: dict, links: str = DEFAULT_LINK_MODE) -> None:
     """Écrit les runs ; chaque appel (run en exposant) dont le numéro est dans
     `refs` devient l'appel de sa note (`refs[n]` = id) ou son numéro en exposant
     (`None` : la note est appelée depuis l'autre colonne). Chaque numéro ne sert
@@ -779,22 +789,23 @@ def _emit_with_calls(para, runs, size, refs: dict) -> None:
             pending.append(r)
             continue
         if pending:
-            _emit_runs(para, pending, size)
+            _emit_runs(para, pending, size, links)
             pending = []
         lead = r.text[: len(r.text) - len(r.text.lstrip())]
         trail = r.text[len(r.text.rstrip()):]
         if lead:
-            _emit_runs(para, [TextRun(lead, r.italic, r.bold)], size)
+            _emit_runs(para, [TextRun(lead, r.italic, r.bold)], size, links)
         Footnotes.reference(para, refs.pop(mark, None), mark, size)
         if trail:
             pending.append(TextRun(trail, r.italic, r.bold))
     if pending:
-        _emit_runs(para, pending, size)
+        _emit_runs(para, pending, size, links)
 
 
 def _write_cell(
     cell, paragraph: Optional[Paragraph], number: int, col: int,
     refs: Optional[dict] = None, placed: frozenset = frozenset(),
+    links: str = DEFAULT_LINK_MODE,
 ) -> None:
     cell.width = _COL_W
     _set_cell_margins(cell, *_col_margins(col))
@@ -818,7 +829,7 @@ def _write_cell(
             para.add_run(f"[{number}] ").bold = True  # marqueur sur le 1er bloc
         size = _INDENT_FONT if block.indent >= 1 else None
         if block.runs:
-            _emit_with_calls(para, block.runs, size, refs)
+            _emit_with_calls(para, block.runs, size, refs, links)
         else:
             run = para.add_run(paragraph.text)
             if size is not None:
@@ -828,7 +839,7 @@ def _write_cell(
             continue
         para = cell.add_paragraph() if text_blocks else p
         _style_indent(para, b.indent)
-        _emit_runs(para, b.runs, _INDENT_FONT)
+        _emit_runs(para, b.runs, _INDENT_FONT, links)
 
 
 def _add_heading_row(table, pair, lang_left: str) -> None:
@@ -851,7 +862,7 @@ def _add_heading_row(table, pair, lang_left: str) -> None:
 
 def _add_opinion_table(
     doc: Document, section: AlignedSection, lang_left: str, unanimous: bool,
-    footnotes=None,
+    footnotes=None, links: str = DEFAULT_LINK_MODE,
 ) -> None:
     lang_right = "en" if lang_left == "fr" else "fr"
     table = _new_aligned_table(doc)
@@ -869,8 +880,8 @@ def _add_opinion_table(
         left_para = pair.fr if lang_left == "fr" else pair.en
         right_para = pair.en if lang_left == "fr" else pair.fr
         (lrefs, rrefs), placed = _row_notes(left_para, right_para, footnotes)
-        _write_cell(row.cells[0], left_para, pair.number, 0, lrefs, placed)
-        _write_cell(row.cells[1], right_para, pair.number, 1, rrefs, placed)
+        _write_cell(row.cells[0], left_para, pair.number, 0, lrefs, placed, links)
+        _write_cell(row.cells[1], right_para, pair.number, 1, rrefs, placed, links)
 
 
 # --------------------------------------------------------------------------- #
@@ -880,6 +891,7 @@ def render_docx(
     sections: List[AlignedSection],
     metadata: DocMetadata,
     output_path: str,
+    links: str = DEFAULT_LINK_MODE,
 ) -> str:
     """Produit le fichier .docx bilingue.
 
@@ -887,6 +899,8 @@ def render_docx(
         sections: sections alignées (sortie de l'Aligner).
         metadata: titres/citations FR+EN, ordre des langues.
         output_path: chemin du fichier .docx à écrire.
+        links: citations transformées en hyperliens (`citation_link.LINK_MODES`) :
+            « all » (défaut), « statutes » (lois seulement) ou « none ».
 
     Returns:
         Le chemin du fichier écrit.
@@ -910,6 +924,8 @@ def render_docx(
     _enable_update_fields(doc)
     _set_base_font(doc)
     _create_ref_styles(doc)
+    if links != DEFAULT_LINK_MODE:  # mode « all » : aucune citation non liée
+        _create_plain_citation_style(doc)
     _setup_headers_footers(doc, metadata, sections[0])
 
     # Marqueur précoce pour la 1re opinion : garantit que STYLEREF se résout dès
@@ -918,10 +934,10 @@ def render_docx(
     _add_front_matter(doc, metadata, sections, lang_left)
     doc.add_page_break()
 
-    footnotes = Footnotes(doc, _COL_W, _CELL_GAP, _CONTENT_W)
+    footnotes = Footnotes(doc, _COL_W, _CELL_GAP, _CONTENT_W, links)
     for section in sections:
         _add_ref_markers(doc, section)
-        _add_opinion_table(doc, section, lang_left, unanimous, footnotes)
+        _add_opinion_table(doc, section, lang_left, unanimous, footnotes, links)
 
     _font_safe(doc)
     doc.save(output_path)

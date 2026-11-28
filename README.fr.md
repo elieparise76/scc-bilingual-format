@@ -70,7 +70,16 @@ python main.py 20264           # équivalent — item ID issu de l'URL de la dé
 python main.py "2024 CSC 5" --lang-order fr               # français à gauche (défaut : en)
 python main.py "2024 CSC 5" --output chemin/sortie.docx
 python main.py 20264 --pdf-en en.pdf --pdf-fr fr.pdf      # fournir les PDF localement
+python main.py 20264 --links statutes                      # citations transformées en liens
+python main.py 20264 --report rapport.json                 # rapport JSON (toujours écrit)
 ```
+
+`--links` choisit les citations transformées en hyperliens : `all` (défaut — liens
+CanLII sur les références neutres et Justice Canada sur les lois), `statutes` (lois
+seulement ; les références neutres restent en texte simple) ou `none` (aucun lien). Une
+citation non liée est du texte simple dans le style environnant. Le texte et la mise en
+page sont identiques dans les trois modes. Le rapport JSON indique le mode employé dans
+son champ `links`.
 
 Les formes `CSC` (français) et `SCC` (anglais) de la référence sont toutes deux
 acceptées et renvoient au même document. L'item ID est le nombre dans l'URL de la
